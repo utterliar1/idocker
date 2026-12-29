@@ -99,10 +99,24 @@ const CHECKED = {
 function boot(opts) {
   opts = opts || {};
   const els = {}, docHandlers = {}, fetches = [], sources = [];
+  let toggles = [];
   const documentStub = {
     getElementById(id) { return els[id] || (els[id] = makeEl(id)); },
     createElement(tag) { return makeEl("<" + tag + ">"); },
-    querySelectorAll() { return []; },
+    querySelectorAll(sel) {
+      if (sel !== ".ct-check-toggle") return [];
+      const html = (els.ctBody && els.ctBody.innerHTML) || "";
+      toggles = [];
+      const re = /ct-check-toggle" data-name="([^"]+)"( checked)?/g;
+      let m;
+      while ((m = re.exec(html))) {
+        const el = makeEl("toggle-" + m[1]);
+        el.dataset.name = m[1];
+        el.checked = !!m[2];
+        toggles.push(el);
+      }
+      return toggles;
+    },
     addEventListener(t, fn) { (docHandlers[t] = docHandlers[t] || []).push(fn); },
     hidden: false
   };
@@ -120,7 +134,7 @@ function boot(opts) {
         server: { overview: { docker_version: "28.3.3", status: 1 } },
         check: opts.check === undefined ? CHECKED : opts.check,
         history: [],
-        settings: { pull_timeout: 900, schedules: [] },
+        settings: { pull_timeout: 900, schedules: [], check_exclude: opts.checkExclude || [] },
         mirrors: ["https://docker.1ms.run"]
       }
     };
@@ -132,6 +146,17 @@ function boot(opts) {
     if (url.indexOf("/api/overview") === 0) payload = overviewPayload();
     else if (url.indexOf("/api/check") === 0) payload = { ok: true, job_id: "job-check" };
     else if (url.indexOf("/api/update") === 0) payload = { ok: true, job_id: "job-update" };
+    else if (url.indexOf("/api/images/search") === 0) {
+      payload = { ok: true, data: opts.imageSearch || { page: 1, total: 0, list: [] } };
+    }
+    else if (url.indexOf("/api/settings") === 0) {
+      const ce = init && init.body ? JSON.parse(init.body).check_exclude : null;
+      let list = (opts.checkExclude || []).slice();
+      if (ce && ce.name) {
+        list = ce.excluded ? list.concat([ce.name]) : list.filter((n) => n !== ce.name);
+      }
+      payload = { ok: true, data: { pull_timeout: 900, schedules: [], check_exclude: list } };
+    }
     else if (url.indexOf("/api/history") === 0) payload = { ok: true, data: [] };
     else payload = { ok: true, data: [] };
     return Promise.resolve({
@@ -176,6 +201,7 @@ function boot(opts) {
   vm.runInContext(SRC, ctx, { filename: "app.js" });
   return {
     els, fetches, sources, docHandlers, ls,
+    toggles: () => toggles,
     el: (id) => els[id] || (els[id] = makeEl(id)),
     calls: (prefix) => fetches.filter((f) => f.url.indexOf(prefix) === 0),
     lastHtml: (id) => {
@@ -474,6 +500,175 @@ function boot(opts) {
        app2.el("updStat").textContent);
     ok("没有锁定容器时不显示「切到 latest」按钮",
        app2.el("btnPinToLatest").classList.contains("hidden"));
+  }
+
+  /* ============================================================ */
+  console.log("\n=== G. 第一批：前端转义残留 + 抓包脱敏 ===");
+  {
+    const payload = '"><svg onload=alert(1)>';
+    const app = boot({
+      search: "?autorefresh=5&autocheck=0",
+      imageSearch: { page: 1, total: payload, list: [{
+        namespace: "evil", name: "img", description: "d",
+        star_count: payload, pull_count: payload, is_official: false }] }
+    });
+    await sleep(150);
+    app.el("imgSearch").value = "img";
+    app.el("btnImgSearch").click();
+    await sleep(80);
+    const html = app.lastHtml("imgSearchResult");
+    ok("镜像搜索计数转义（total/star/pull 不注入标签）",
+       html.indexOf("<svg onload") < 0 && html.indexOf("&lt;svg") >= 0,
+       html.slice(0, 400));
+    ok("repo 不拼进 querySelector 选择器",
+       SRC.indexOf("'.si-tag[data-repo=\"") < 0 && SRC.indexOf('querySelectorAll(".si-tag")') >= 0);
+
+    // renderFlow：snapshot 里的 step.state 异常值白名单化
+    app.el("btnCheck").click();
+    await sleep(80);
+    const es = app.sources[app.sources.length - 1];
+    es.emitRaw("snapshot", JSON.stringify({
+      id: "job-check", kind: "check", targets: [],
+      steps: [{ key: "login", name: "登录", desc: "", state: payload, message: "" }]
+    }));
+    await sleep(30);
+    const flow = app.lastHtml("flow");
+    ok("流程 step.state 白名单化（不注入 class 属性）",
+       flow.indexOf("<svg onload") < 0 && flow.indexOf('class="step pending"') >= 0,
+       flow.slice(0, 300));
+    ok("历史日志 level 白名单化",
+       SRC.indexOf('["plain", "debug", "error", "warn", "info", "ok"]') >= 0);
+  }
+  {
+    // capture-ikuai-api.js：记录/导出前脱敏（登录 pass 可逆，绝不能落明文）
+    const capSrc = fs.readFileSync(
+      path.join(__dirname, "..", "capture-ikuai-api.js"), "utf8");
+    const logs = [];
+    const capCtx = {
+      console: { log: (...a) => logs.push(a.join(" ")), warn() {} },
+      location: { href: "https://router.example/" },
+      document: {
+        createElement: () => ({ click() {} }),
+        body: { appendChild() {}, removeChild() {} }
+      },
+      Blob: class { constructor(parts) { this.parts = parts; } },
+      URL: { createObjectURL: () => "blob:fake" },
+      Headers: class {},
+      XMLHttpRequest: class {}
+    };
+    capCtx.window = capCtx;
+    capCtx.fetch = () => Promise.resolve({});
+    vm.createContext(capCtx);
+    vm.runInContext(capSrc, capCtx, { filename: "capture-ikuai-api.js" });
+    capCtx.fetch("/Action/login", {
+      method: "POST",
+      headers: { Authorization: "Basic c2VjcmV0", "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", passwd: "md5secret",
+                             pass: "c2FsdF9wbGFpbnNlY3JldA==",
+                             nested: { token: "tok-secret" } })
+    });
+    const dump = capCtx.__IKUAI_CAP__.dump();
+    ok("抓包导出不含明文/可逆凭据",
+       dump.indexOf("md5secret") < 0 && dump.indexOf("c2FsdF9wbGFpbnNlY3JldA==") < 0
+       && dump.indexOf("tok-secret") < 0 && dump.indexOf("c2VjcmV0") < 0,
+       dump.slice(0, 400));
+    ok("抓包导出保留结构且打码为 ***",
+       dump.indexOf("passwd") >= 0 && dump.indexOf("***") >= 0
+       && dump.indexOf("admin") >= 0,
+       dump.slice(0, 400));
+    ok("抓包控制台打印也不泄漏凭据",
+       logs.join("\n").indexOf("md5secret") < 0
+       && logs.join("\n").indexOf("c2FsdF9wbGFpbnNlY3JldA==") < 0);
+  }
+
+
+  /* ============================================================ */
+  console.log("\n=== H. 检测豁免名单：已跳过徽标 / 计数 / 开关 / autocheck 标记 ===");
+  {
+    // 窄屏防回归：开关轨道不得被 flex 压缩，否则开状态圆钮溢出压住文字
+    // （iOS Safari 实机截图复现）。这是 CSS 文本断言，防的是关键规则被删改，
+    // 不能替代真机渲染检查。
+    const css = fs.readFileSync(
+      path.join(__dirname, "..", "webapp", "app", "static", "style.css"), "utf8");
+    ok("mini-switch 不被 flex 压缩",
+       /\.mini-switch\s*\{[^}]*flex:\s*0 0 auto/.test(css));
+    ok("自动检测文字不被压缩",
+       /\.ct-autocheck > span\s*\{[^}]*flex:\s*0 0 auto/.test(css));
+    // 纵向对齐防回归：mini-switch 必须与顶部「演练」开关同一结构
+    // （隐藏 input + span.switch-track，圆钮是轨道 ::after）。
+    // 拿 checkbox 本身当轨道时 iOS Safari 伪元素定位不可靠，
+    // 圆钮会纵向偏离轨道中心（实机截图复现）。
+    const appJs = fs.readFileSync(
+      path.join(__dirname, "..", "webapp", "app", "static", "app.js"), "utf8");
+    ok("mini-switch input 隐藏、轨道走 switch-track",
+       /\.mini-switch input\s*\{[^}]*display:\s*none/.test(css)
+       && /\.switch-track\s*\{[^}]*flex:\s*0 0 32px[^}]*height:\s*18px/.test(css)
+       && /\.switch-track::after\s*\{[^}]*top:\s*2px[^}]*width:\s*14px[^}]*height:\s*14px/.test(css)
+       && /\.mini-switch input:checked \+ \.switch-track::after/.test(css));
+    ok("不再拿 checkbox 本身当轨道",
+       !/\.mini-switch input::after/.test(css)
+       && !/\.mini-switch input\s*\{[^}]*appearance/.test(css));
+    ok("容器行与定时任务开关都带 switch-track 轨道",
+       /ct-check-toggle[\s\S]{0,160}?><span class="switch-track"><\/span>/.test(appJs)
+       && /sc-toggle[\s\S]{0,160}?><span class="switch-track"><\/span>/.test(appJs));
+  }
+  {
+    // clash、adguard 本来有新版，豁免 clash 后只剩 adguard 算可更新
+    const app = boot({ search: "?autorefresh=5&autocheck=0", checkExclude: ["clash"] });
+    await sleep(150);
+    const html = app.lastHtml("ctBody");
+    ok("豁免容器显示「已跳过」徽标", /badge gray[^>]*>已跳过/.test(html), html.slice(0, 600));
+    ok("每行有自动检测开关", (html.match(/ct-check-toggle/g) || []).length === 3);
+    ok("豁免行开关为关、其余为开",
+       /ct-check-toggle" data-name="clash">/.test(html)
+       && /ct-check-toggle" data-name="lucky" checked>/.test(html), html.slice(0, 800));
+    const stat = app.el("updStat").textContent;
+    ok("概览只算未豁免的可更新数", /有 1 个容器可以更新/.test(stat), stat);
+    ok("一键更新只更新未豁免的", app.el("btnUpdateAll").textContent === "更新这 1 个",
+       app.el("btnUpdateAll").textContent);
+  }
+  {
+    // 全部最新 + 一个豁免：不谎报全部最新，也不算未确认
+    const allLatest = {
+      checked_at: Math.floor(Date.now() / 1000) - 60, at_str: "2026-09-26 19:50:00",
+      items: {
+        "metacubex/mihomo:latest": { status: "unknown" },
+        "gdy666/lucky:2.27.2": { status: "latest" },
+        "adguard/adguardhome:latest": { status: "latest" }
+      }
+    };
+    const app = boot({ search: "?autorefresh=5&autocheck=0",
+                       check: allLatest, checkExclude: ["clash"] });
+    await sleep(150);
+    const stat = app.el("updStat").textContent;
+    ok("豁免不计入未确认、结论交代跳过数",
+       /检测的 2 个容器都已是最新（另 1 个已跳过自动检测）/.test(stat), stat);
+  }
+  {
+    // 开关切换即时保存到 /api/settings
+    const app = boot({ search: "?autorefresh=5&autocheck=0" });
+    await sleep(150);
+    const t = app.toggles().filter((x) => x.dataset.name === "clash")[0];
+    ok("能找到 clash 的自动检测开关", !!t);
+    if (t) {
+      t.checked = false;
+      (t._listeners.change || []).forEach((fn) => fn.call(t, { target: t }));
+    }
+    await sleep(80);
+    const posts = app.calls("/api/settings");
+    ok("关开关即时保存豁免",
+       posts.length === 1 && posts[0].body.check_exclude.name === "clash"
+       && posts[0].body.check_exclude.excluded === true, posts);
+    ok("保存后界面显示已跳过", /已跳过/.test(app.lastHtml("ctBody")));
+  }
+  {
+    // 页面 autocheck 带 auto:true，手动点击不带
+    const stale = { checked_at: 1, at_str: "2026-09-20 10:00:00", items: {} };
+    const app = boot({ check: stale });
+    await sleep(1200);
+    const autoCalls = app.calls("/api/check");
+    ok("页面自动检测带 auto 标记",
+       autoCalls.length >= 1 && autoCalls[0].body.auto === true, autoCalls);
   }
 
   console.log("\n----------------------------------------");

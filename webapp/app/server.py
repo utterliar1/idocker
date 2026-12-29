@@ -55,7 +55,7 @@ import notify as N             # noqa: E402
 import scheduler as SC         # noqa: E402
 import store as S              # noqa: E402
 
-VERSION = "1.6.2"
+VERSION = "1.6.6"
 CFG = A.load_config()
 MANAGER = J.JobManager(CFG)
 # 持久化设置：页面里改的下载超时、定时任务、通知时机都落在这里（Docker 卷 /data）
@@ -144,13 +144,77 @@ def _digest_eq(a, b):
                                str(b if b is not None else "").encode("utf-8"))
 
 
+AUTH_MIN_PASS_LEN = 12             # 短于此只告警不拒绝（避免升级把人锁在外面）
+# compose / .env.example / README 里出现过的占位符。照抄没改就等于
+# 用公开已知的口令挂在网上，必须 fail-closed，而不是当真密码用。
+AUTH_PLACEHOLDER_PASSES = frozenset([
+    "请改成访问密码", "请改成你的密码", "你自己设一个访问密码",
+    "你的网页访问密码", "你的爱快密码", "你的爱快登录密码",
+])
+
+
+def _auth_user():
+    return os.environ.get("AUTH_USER") or ""
+
+
+def _auth_pass():
+    return os.environ.get("AUTH_PASS") or ""
+
+
 def auth_enabled():
-    return bool(os.environ.get("AUTH_USER") or "")
+    """账号或密码任一被设置，就视为「打算开认证」。
+
+    早期只看 AUTH_USER：只设 AUTH_PASS、漏设 AUTH_USER 时认证全开
+    且无任何提示，用户以为开了、实际裸奔。现在单边配置走
+    auth_misconfigured() 的 fail-closed 路径。
+    """
+    return bool(_auth_user() or _auth_pass())
+
+
+def auth_placeholder_pass():
+    return _auth_pass() in AUTH_PLACEHOLDER_PASSES
 
 
 def auth_misconfigured():
-    """开了账号却没设密码 —— 必须 fail-closed，否则空密码就能登录。"""
-    return auth_enabled() and not (os.environ.get("AUTH_PASS") or "")
+    """认证配置错误 —— 必须 fail-closed，拒绝一切登录。
+
+    三种形态：只设账号没设密码（空密码后门）、只设密码没设账号
+    （早期会全开）、密码还是文档占位符（公开已知口令）。
+    不退出进程：服务保持应答、health 仍可探活，改好 .env 重启即可，
+    不会陷入崩溃循环；但部署前必须先确认 .env 已设强密码，
+    否则升级后会被自己锁在外面（见部署说明）。
+    """
+    if not auth_enabled():
+        return False
+    if not _auth_user() or not _auth_pass():
+        return True
+    return auth_placeholder_pass()
+
+
+def auth_warnings():
+    """启动时要大声说出来的认证问题（空列表 = 没问题）。"""
+    out = []
+    if not auth_enabled():
+        out.append("⚠⚠ 访问认证未开启（AUTH_USER / AUTH_PASS 都未设置）："
+                   "任何能连到本端口的人都能操作路由器 Docker，"
+                   "切勿暴露到公网，内网使用也请尽快设置强密码")
+    elif not _auth_user():
+        out.append("⚠ 已设置 AUTH_PASS 但未设置 AUTH_USER：出于安全一律拒绝登录，"
+                   "请补上 AUTH_USER 后重启容器")
+    elif not _auth_pass():
+        out.append("⚠ 已设置 AUTH_USER 但未设置 AUTH_PASS：出于安全一律拒绝登录，"
+                   "请补上 AUTH_PASS 后重启容器")
+    elif auth_placeholder_pass():
+        out.append("⚠ AUTH_PASS 还是文档占位符（公开已知口令）：出于安全一律拒绝登录，"
+                   "请在 .env 里改成自己设的强密码后重启容器")
+    elif len(_auth_pass()) < AUTH_MIN_PASS_LEN:
+        out.append("⚠ AUTH_PASS 长度不足 %d 位：本服务可能经反代暴露公网，"
+                   "Basic 与表单登录都有在线爆破风险，建议换成长密码"
+                   % AUTH_MIN_PASS_LEN)
+    ikuai_pass = os.environ.get("IKUAI_PASS") or ""
+    if ikuai_pass in AUTH_PLACEHOLDER_PASSES:
+        out.append("⚠ IKUAI_PASS 还是文档占位符：请在 .env 里改成爱快真实登录密码")
+    return out
 
 
 def _session_secret():
@@ -183,7 +247,7 @@ def read_session_token(token):
         return None
     payload = "%s|%s" % (user, exp_s)
     want = hmac.new(_session_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, want):                      # 防时序攻击
+    if not _digest_eq(sig, want):       # 防时序攻击；且非 ASCII 签名不抛 TypeError
         return None
     try:
         if int(exp_s) < time.time():
@@ -362,11 +426,11 @@ class Handler(BaseHTTPRequestHandler):
     def _auth_ok(self):
         if not auth_enabled():
             return True
-        want_user = os.environ.get("AUTH_USER") or ""
-        want_pass = os.environ.get("AUTH_PASS") or ""
-        # 只设了账号没设密码 = 配置错误。必须拒绝一切登录（fail-closed），
-        # 否则 compare_digest("", "") 为真 → 空密码即可进入。
-        if not want_pass:
+        want_user = _auth_user()
+        want_pass = _auth_pass()
+        # 配置错误（单边设置 / 占位符密码）必须拒绝一切登录
+        # （fail-closed），否则空账号+密码、或公开已知占位符即可进入。
+        if auth_misconfigured():
             return False
 
         # 1) 会话 cookie —— 登录页表单写入的，浏览器会自动带上
@@ -376,16 +440,26 @@ class Handler(BaseHTTPRequestHandler):
             if user and _digest_eq(user, want_user):
                 return True
 
-        # 2) 仍然接受 Basic 头：curl、脚本、旧书签、CI 都不受影响
+        # 2) 仍然接受 Basic 头：curl、脚本、旧书签、CI 都不受影响。
+        #    但失败必须与表单登录共用同一张限流表 —— 早期 Basic 不计数，
+        #    公网上对任意 /api/* 带 Basic 头就能无限猜密码，表单的
+        #    「5 次锁 60 秒」形同虚设。锁定期内连正确密码也先挡住，
+        #    与表单路径口径一致；成功则清掉失败记录。
         header = self.headers.get("Authorization") or ""
         if header.startswith("Basic "):
+            ip = self._client_ip()
+            if login_locked_for(ip):
+                return False
             try:
-                raw = base64.b64decode(header[6:]).decode("utf-8", "replace")
-                user, _, pw = raw.partition(":")
-                if _digest_eq(user, want_user) and _digest_eq(pw, want_pass):
+                raw = base64.b64decode(header[6:], validate=True).decode("utf-8", "replace")
+                user, sep, pw = raw.partition(":")
+                if sep and _digest_eq(user, want_user) and _digest_eq(pw, want_pass):
+                    clear_login_fails(ip)
                     return True
             except Exception:                                   # noqa: BLE001
-                return False
+                pass
+            note_login_fail(ip)
+            return False
         return False
 
     def _csrf_ok(self):
@@ -515,10 +589,12 @@ class Handler(BaseHTTPRequestHandler):
         if not auth_enabled():                  # 没开认证就不用登录
             return self._redirect(next_url)
 
-        want_user = os.environ.get("AUTH_USER") or ""
-        want_pass = os.environ.get("AUTH_PASS") or ""
-        # 配置错误（有账号无密码）：一律拒绝，绝不放空密码进来
-        if (want_pass and _digest_eq(user, want_user) and _digest_eq(pw, want_pass)):
+        want_user = _auth_user()
+        want_pass = _auth_pass()
+        # 配置错误（单边设置 / 占位符密码）：一律拒绝，
+        # 绝不放空账号、空密码或公开已知占位符进来
+        if (not auth_misconfigured()
+                and _digest_eq(user, want_user) and _digest_eq(pw, want_pass)):
             clear_login_fails(ip)
             self.send_response(302)
             self._set_session_cookie(user)
@@ -763,7 +839,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body() or {}
             if path == "/api/check":
-                job = MANAGER.create("check", [])
+                # auto=True 是页面 autocheck：后端从 settings 读豁免名单过滤，
+                # 前端传什么名单都不算数。手动点击不带 auto，全部都查。
+                names = body.get("containers") or []
+                names = [str(n) for n in names if str(n).strip()] \
+                    if isinstance(names, list) else []
+                exclude = STORE.check_exclude() if body.get("auto") else None
+                job = MANAGER.create("check", names, check_exclude=exclude)
                 return self._send_json({"ok": True, "job_id": job.id})
             if path == "/api/update":
                 names = body.get("containers") or ([body["container"]] if body.get("container") else [])
@@ -874,6 +956,18 @@ class Handler(BaseHTTPRequestHandler):
                         STORE.set_notify_mode(body.get("notify_mode"))
                     except ValueError as e:
                         raise ApiError(str(e))
+                if body.get("check_exclude") is not None:
+                    ce = body.get("check_exclude")
+                    try:
+                        if isinstance(ce, dict):
+                            STORE.set_check_excluded(ce.get("name"),
+                                                     bool(ce.get("excluded")))
+                        elif isinstance(ce, list):
+                            STORE.set_check_exclude(ce)
+                        else:
+                            raise ApiError("check_exclude 格式不对")
+                    except ValueError as e:
+                        raise ApiError(str(e))
                 return self._send_json({"ok": True, "data": self._schedules_view()})
             if path == "/api/schedules":
                 return self._send_json({"ok": True, "data": self._schedule_action(body)})
@@ -937,8 +1031,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("已有任务在执行，请等它跑完再试", 409)
         if item["mode"] == "update" and not item["targets"]:
             raise ApiError("这条任务没有选择目标容器")
+        # 「立即执行」是用户当场点的，口径同手动：检测不套豁免名单
+        # （auto=True 只保留给更新的 digest 比对语义）。
         job = MANAGER.create(item["mode"], item["targets"], item.get("tag") or None,
-                             auto=True, schedule_id=sid)
+                             auto=True, schedule_id=sid, check_exclude=None)
         STORE.mark_run(sid, job.id)
         view = self._schedules_view()
         view["job_id"] = job.id
@@ -1059,12 +1155,11 @@ def main():
     print("  下载超时    %d 秒（可在页面上调整）" % CFG["pull_timeout"], flush=True)
     print("  定时任务    %d 条" % len(STORE.schedules()), flush=True)
     print("  演练模式    %s" % ("开启" if CFG.get("dry_run") else "关闭"), flush=True)
-    print("  访问认证    %s" % ("登录页（账号 %s）" % os.environ["AUTH_USER"]
+    print("  访问认证    %s" % ("登录页（账号 %s）" % (_auth_user() or "(未设置 AUTH_USER)")
                               if auth_enabled() else "关闭"), flush=True)
     print("=" * 62, flush=True)
-    if auth_misconfigured():
-        print("⚠ 已设置 AUTH_USER 但未设置 AUTH_PASS：出于安全一律拒绝登录，"
-              "请补上 AUTH_PASS 后重启容器", flush=True)
+    for _warn in auth_warnings():
+        print(_warn, flush=True)
     if not CFG["router"]["url"]:
         print("⚠ 未配置 IKUAI_URL，页面能打开但无法读取容器", flush=True)
 

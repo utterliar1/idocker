@@ -7,13 +7,25 @@
   · 被拒绝 → 抛「已存在相同内容 该镜像已存在，请勿重复下载」
 
 用法：
-    python _test/probe_pull.py <ns> <name> <tag>            # 只提交，不等待
-    python _test/probe_pull.py <ns> <name> <tag> --wait 2400
+    python _test/probe_pull.py <ns> <name> <tag> --go             # 只提交，不等待
+    python _test/probe_pull.py <ns> <name> <tag> --wait 2400 --go
+
+⚠ 这是真机写操作脚本（会向爱快下发 docker_image install）：
+不带 --go 只打印将拉取的镜像，不读 .env、不登录、不下发。
 """
 import json
 import os
 import sys
 import time
+
+_ARGS = [a for a in sys.argv[1:] if a != "--go"]
+if "--go" not in sys.argv:
+    if len(_ARGS) >= 3:
+        print("（只读模式，未执行：将向爱快下发 docker_image install %s/%s:%s。"
+              "加 --go 才真的执行。）" % (_ARGS[0], _ARGS[1], _ARGS[2]))
+    else:
+        print("（只读模式，未执行。用法：python _test/probe_pull.py <ns> <name> <tag> --go）")
+    sys.exit(0)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -35,12 +47,12 @@ os.environ["IKUAI_PASS"] = vals.get("ikuai_pw", "")
 
 import ikuai_api as A  # noqa: E402
 
-NS = sys.argv[1]
-NAME = sys.argv[2]
-TAG = sys.argv[3]
+NS = _ARGS[0]
+NAME = _ARGS[1]
+TAG = _ARGS[2]
 WAIT = 0
-if "--wait" in sys.argv:
-    WAIT = int(sys.argv[sys.argv.index("--wait") + 1])
+if "--wait" in _ARGS:
+    WAIT = int(_ARGS[_ARGS.index("--wait") + 1])
 
 cfg = A.load_config()
 ctx = A.Ctx(logger=lambda m, **k: None)

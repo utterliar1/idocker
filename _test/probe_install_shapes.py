@@ -10,14 +10,31 @@
 status 图例：-1=下载失败  0=已下载  1=下载中  2=加入任务列表  3=排队  4/5=被占用
 
 用法：
-  python _test/probe_install_shapes.py A
-  python _test/probe_install_shapes.py B
-  python _test/probe_install_shapes.py C
+  python _test/probe_install_shapes.py A --go
+  python _test/probe_install_shapes.py B --go
+  python _test/probe_install_shapes.py C --go
+
+⚠ 这是真机写操作脚本（会向爱快下发 docker_image install）：
+不带 --go 只打印将提交的 payload，不读 .env、不登录、不下发。
 """
 import json
 import os
 import sys
 import time
+
+_ARGS = [a for a in sys.argv[1:] if a != "--go"]
+_WHICH = (_ARGS[0] if _ARGS else "A").upper()
+if "--go" not in sys.argv:
+    _shapes = {
+        "A": {"name": "vaultwarden/server", "tag": "1.37.4"},
+        "B": {"namespace": "vaultwarden", "name": "server", "tag": "1.37.4"},
+        "C": {"namespace": "vaultwarden", "name": "server", "tag": "1.37.3-alpine"},
+        "D": {"namespace": "gdy666", "name": "lucky", "tag": "2.27.1"},
+    }
+    print("（只读模式，未执行：实验 %s 将向爱快提交 docker_image install %s，"
+          "并盯 6 分钟。加 --go 才真的执行。）"
+          % (_WHICH, json.dumps(_shapes.get(_WHICH, _shapes["D"]), ensure_ascii=False)))
+    sys.exit(0)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -38,7 +55,7 @@ os.environ["IKUAI_PASS"] = vals.get("ikuai_pw", "")
 
 import ikuai_api as A  # noqa: E402
 
-which = (sys.argv[1] if len(sys.argv) > 1 else "A").upper()
+which = _WHICH
 LOGO = "https://static.1ms.run/image/avatar/default.png"
 
 if which == "A":

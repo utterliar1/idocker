@@ -3,8 +3,10 @@
 """让飞牛上的 webapp 真实执行一次容器更新，并打印完整过程。
 
 用法（在飞牛 webapp 目录，需先 . ./.env 拿到 AUTH_*）：
-    python3 _do_update.py lucky 2.27.2
-    python3 _do_update.py clash            # 不指定 tag 则沿用容器原 tag
+    python3 _test/do_update.py lucky 2.27.2 --go
+    python3 _test/do_update.py clash --go   # 不指定 tag 则沿用容器原 tag
+
+⚠ 这是真机写操作脚本：不带 --go 只打印将做什么，不发任何请求。
 """
 import base64
 import json
@@ -13,6 +15,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+_ARGS = [a for a in sys.argv[1:] if a != "--go"]
+if "--go" not in sys.argv:
+    _names = _ARGS[0].split(",") if _ARGS else ["lucky"]
+    _tag = _ARGS[1] if len(_ARGS) > 1 else None
+    print("（只读模式，未执行：将通过 http://127.0.0.1:3001 真实更新 %s → %s。"
+          "加 --go 才真的执行。）" % ("、".join(_names), _tag or "沿用原 tag"))
+    sys.exit(0)
 
 BASE = "http://127.0.0.1:3001"   # 宿主机端口（容器内是 8088，但宿主 8088 被 filebrowser 占了）
 AUTH = "Basic " + base64.b64encode(
@@ -32,8 +42,8 @@ def call(path, body=None, timeout=60):
         return json.loads(e.read().decode("utf-8"))
 
 
-names = sys.argv[1].split(",") if len(sys.argv) > 1 else ["lucky"]
-tag = sys.argv[2] if len(sys.argv) > 2 else None
+names = _ARGS[0].split(",") if _ARGS else ["lucky"]
+tag = _ARGS[1] if len(_ARGS) > 1 else None
 print("提交更新：%s → %s" % ("、".join(names), tag or "沿用原 tag"))
 
 res = call("/api/update", {"containers": names, "tag": tag})

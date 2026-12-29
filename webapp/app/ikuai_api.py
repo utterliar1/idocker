@@ -126,9 +126,17 @@ class Ctx(object):
 # API 客户端
 # --------------------------------------------------------------------
 class IKuai(object):
-    def __init__(self, cfg, ctx):
+    def __init__(self, cfg, ctx, dry_run=None):
         self.cfg = cfg
         self.ctx = ctx
+        # 干跑是**实例级**开关：更新任务把本次有效值（手动勾选优先，
+        # 否则回退 DRY_RUN 环境默认）注入进来，call() 只认这里。
+        # 早期 call() 直接读全局 cfg["dry_run"]，手动勾「演练」而环境
+        # DRY_RUN=0 时，演练会真实下发 docker_image install，日志却说
+        # 「未对路由器做任何修改」；反之环境 DRY_RUN=1 时手动真实更新
+        # 也会被全局开关悄悄拦下。dry_run=None 仅供管理写等无任务
+        # 上下文的调用回退到配置默认。
+        self.dry_run = bool(cfg.get("dry_run")) if dry_run is None else bool(dry_run)
         r = cfg["router"]
         host = (r.get("url") or "").strip()
         if not host:
@@ -231,7 +239,7 @@ class IKuai(object):
 
     def call(self, func_name, action, param=None):
         write = is_write(action)
-        if write and self.cfg.get("dry_run"):
+        if write and self.dry_run:
             self.ctx.logger("  ↑ DRY-RUN：已跳过写操作 %s.%s" % (func_name, action), level="warn")
             return {"code": 0, "message": "(dry-run 未执行)", "_dry_run": True}
         with self._lock:

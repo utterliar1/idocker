@@ -7,6 +7,9 @@
 .env.*
 !.env.example
 config.json
+# 抓包导出（即使已脱敏也按敏感文件处理，绝不入库）
+*-capture.json
+ikuai-api-capture.json
 webapp/.env
 webapp/config.json
 

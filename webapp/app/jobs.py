@@ -105,7 +105,8 @@ class BusyError(Exception):
 
 
 class Job(object):
-    def __init__(self, kind, targets, tag=None, auto=False, schedule_id="", dry=None):
+    def __init__(self, kind, targets, tag=None, auto=False, schedule_id="", dry=None,
+                 check_exclude=None):
         self.id = uuid.uuid4().hex[:12]
         self.kind = kind                    # 'update' | 'check'
         self.targets = list(targets)
@@ -119,6 +120,9 @@ class Job(object):
         # 手动请求里的 dry_run 写进全局 CFG，导致用户勾一次干跑后，此后所有
         # 定时任务都静默变成空跑 —— 界面上还显示「已完成」，没有任何提示。
         self.dry = None if dry is None else bool(dry)
+        # 检测豁免名单快照：只有自动检测（页面 autocheck / 定时「只检测」）才传，
+        # 名单由后端从 settings 读，**不接受前端传名单**。手动检测传 None = 全查。
+        self.check_exclude = [str(n) for n in (check_exclude or []) if str(n).strip()]
         self.schedule_id = schedule_id or ""
         self.schedule_ids = [self.schedule_id] if self.schedule_id else []
         self.created = time.time()
@@ -175,6 +179,7 @@ class Job(object):
             return {"id": self.id, "kind": self.kind, "targets": self.targets,
                     "tag": self.tag, "created": self.created, "finished": self.finished,
                     "ok": self.ok, "auto": self.auto, "schedule_id": self.schedule_id,
+                    "check_exclude": list(self.check_exclude),
                     "schedule_ids": list(self.schedule_ids),
                     "message": self.final_message,
                     "steps": [dict(s) for s in self.steps],
@@ -269,7 +274,8 @@ class JobManager(object):
                 _warn("历史记录写入失败（%s）：%s" % (self.history_path, e))
 
     # -- 生命周期 --------------------------------------------------
-    def create(self, kind, targets, tag=None, auto=False, schedule_id="", dry=None):
+    def create(self, kind, targets, tag=None, auto=False, schedule_id="", dry=None,
+               check_exclude=None):
         with self._lock:
             # 更新任务互斥：两个任务同时改容器会互相打断，也会让「验证」拿错状态
             if kind == "update":
@@ -285,7 +291,8 @@ class JobManager(object):
                     cur.add_schedule_id(schedule_id)
                     return cur
 
-            job = Job(kind, targets, tag, auto=auto, schedule_id=schedule_id, dry=dry)
+            job = Job(kind, targets, tag, auto=auto, schedule_id=schedule_id, dry=dry,
+                      check_exclude=check_exclude)
             if kind == "update":
                 self._busy = job.id
             else:
@@ -354,11 +361,15 @@ class JobManager(object):
     def _run_update(self, job, ctx):
         cfg = self.cfg
         targets = job.targets
+        # 本次任务的有效干跑值：手动请求传来什么就是什么；定时任务没传，
+        # 回退到环境变量 DRY_RUN 的默认值。算好后注入 IKuai 实例，
+        # 全流程只认这一个值，绝不读/写全局可变状态（见 ikuai_api.IKuai）。
+        dry = job.dry if job.dry is not None else bool(cfg.get("dry_run"))
 
         # 1. 登录
         job.step("login", "running", "正在登录 %s" % cfg["router"]["url"])
         job.log("登录爱快 %s（账号 %s）" % (cfg["router"]["url"], cfg["router"]["username"]))
-        ik = A.IKuai(cfg, ctx)
+        ik = A.IKuai(cfg, ctx, dry_run=dry)
         ik.login()
         job.step("login", "done", "会话已建立")
 
@@ -504,10 +515,6 @@ class JobManager(object):
                     job.log("内容没有变化，但容器还挂在 %s 上 → 仍然要重启才能切到 %s"
                             % (cur_tag, new_tag), level="warn")
 
-            # 干跑开关跟随本次任务：手动请求传来什么就是什么；定时任务没传，
-            # 回退到环境变量 DRY_RUN 的默认值。绝不读/写全局可变状态。
-            dry = job.dry if job.dry is not None else bool(cfg.get("dry_run"))
-
             # ---- 预检：本地已有同名同 tag 的记录，而内容确实落后于上游 ----
             # 爱快判断「要不要下载」只看**同名同 tag 的本地记录在不在**，不比对内容。
             # 而它表达「我不下」的方式有两种，第二种极其坑人：
@@ -573,10 +580,28 @@ class JobManager(object):
             if unmapped:
                 job.log("容器声明了 %d 个端口但未做宿主映射（doc_docker 路由直连，属正常）"
                         % unmapped, level="warn")
+            # 干跑必须在 install **下发之前**就分支：install 本身就是写操作，
+            # 演练若先发它再模拟后续步骤，镜像会被真实拉取，日志却声称
+            # 「未做任何修改」。实例级 dry_run 是第二道闸（见 ikuai_api），
+            # 这里提前分支保证演练流程连写请求都不构造。
+            if dry:
+                job.step("pull", "done", "演练：未下发下载")
+                job.step("download", "done", "演练：跳过等待")
+                job.step("update", "done", "演练：未实际执行")
+                try:
+                    cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
+                    job.step("verify", "done", "演练，保持原状：" + (cur.get("status") or "未知"))
+                except A.IKuaiError:
+                    job.step("verify", "done", "演练：未验证")
+                job.log("🔎 演练完成，未对路由器做任何修改（未下发镜像下载）。"
+                        "关掉顶栏的「演练」后重跑就会真实执行。",
+                        level="warn")
+                continue
+
             since = int(time.time())
             already = False
             # 拉取前先记下本地镜像的内容指纹（镜像 ID）
-            sig_before = "" if dry else A.image_signature(ik, repo, new_tag)
+            sig_before = A.image_signature(ik, repo, new_tag)
             try:
                 ik.call("docker_image", "install",
                         {"name": iname, "tag": new_tag,
@@ -590,20 +615,7 @@ class JobManager(object):
                 else:
                     raise
             job.step("pull", "done",
-                     "镜像已是最新" if already else ("演练：只走流程" if dry else "下载任务已下发"))
-
-            # 干跑模式：写操作都被拦下了，后面的等待/更新/验证都没有真实意义，直接模拟
-            if dry:
-                job.step("download", "done", "演练：跳过等待")
-                job.step("update", "done", "演练：未实际执行")
-                try:
-                    cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
-                    job.step("verify", "done", "演练，保持原状：" + (cur.get("status") or "未知"))
-                except A.IKuaiError:
-                    job.step("verify", "done", "演练：未验证")
-                job.log("🔎 演练完成，未对路由器做任何修改。关掉顶栏的「演练」后重跑就会真实执行。",
-                        level="warn")
-                continue
+                     "镜像已是最新" if already else "下载任务已下发")
 
             # 「本地已有该镜像」不等于「容器正在用它」。
             # 指定 tag 更新时，镜像可能早就下好了、容器却还挂在旧 tag 上
@@ -1145,7 +1157,68 @@ class JobManager(object):
         local = A.LocalImages(A.get_local_images(ik))
         job.step("read", "done", "%d 个容器 / %d 个镜像" % (len(cs), len(local)))
 
+        # 本次检测范围：targets 非空 = 只查选中的（定时任务选了目标时）；
+        # 为空 = 全部。自动检测再叠加豁免名单（job.check_exclude，后端快照）。
+        targets = [str(t) for t in (job.targets or []) if str(t).strip()]
+        if targets:
+            by_name = {c["name"]: c for c in cs}
+            missing = [n for n in targets if n not in by_name]
+            if missing:
+                job.log("目标容器不存在，已忽略：%s" % "、".join(missing), level="warn")
+            selected = [by_name[n] for n in targets if n in by_name]
+        else:
+            selected = list(cs)
+        exclude = set(job.check_exclude or [])
+        skipped_names = [c["name"] for c in selected if c["name"] in exclude]
+
+        # 先把要查的镜像去重列出来。顺序 = 容器顺序，结果也按这个顺序落 ——
+        # 并发查询只影响快慢，不影响页面上看到的行序和日志顺序。
+        # 共用同一镜像时：只要还有一个没豁免的容器在用，就必须查（结果归它）；
+        # 全部使用者都豁免才整图跳过。
+        plans, plan_by_key, skipped_results = [], {}, []
+        for c in selected:
+            image = c.get("image") or ""
+            repo, tag = A.repo_of(image), A.split_image(image)[2]
+            key = "%s:%s" % (repo, tag)
+            if c["name"] in exclude:
+                if key not in plan_by_key and not any(
+                        r["image"] == key for r in skipped_results):
+                    skipped_results.append({
+                        "container": c["name"], "image": key, "local": "—",
+                        "status": "skipped", "digest": "", "registry": "",
+                        "pinned": "", "local_id": "", "upstream_id": "",
+                        "basis": "excluded", "newer_tag": ""})
+                continue
+            if key in plan_by_key:
+                continue
+            img = local.find(repo, tag)
+            local_ts, _src = local.pulled_at(img)
+            plan = {
+                "container": c["name"], "repo": repo, "tag": tag, "key": key,
+                "local": local_ts or "—",
+                # 本地镜像是「哪一份内容」的唯一依据：爱快记录的镜像 ID 就是
+                # config blob 的 sha256，和上游 amd64 子清单里的 config.digest 同层。
+                "local_sig": str((img or {}).get("id") or ""),
+            }
+            plans.append(plan)
+            plan_by_key[key] = plan
+            # 之前因豁免记下的 skipped 若被同镜像的非豁免容器覆盖，就不再算跳过
+            skipped_results = [r for r in skipped_results if r["image"] != key]
+
         job.step("query", "running", "查询上游内容指纹")
+        if skipped_names:
+            job.log("豁免名单跳过自动检测：%s" % "、".join(skipped_names))
+        if not plans:
+            # 全部豁免（或无目标）：正常完成，不解析加速源、不打 registry。
+            job.step("query", "done",
+                     "全部 %d 个容器已豁免跳过" % len(skipped_names) if skipped_names
+                     else "没有需要检测的容器")
+            job.emit("check_result", results=skipped_results)
+            self._save_last_check(skipped_results)
+            msg = ("已跳过 %d 个豁免容器，未检测" % len(skipped_names)
+                   if skipped_names else "没有需要检测的容器")
+            job.log("检测完成，" + msg)
+            return True, msg
         # 用爱快自己配置的加速源去查，保证「检测的源」和「拉取的源」一致
         registries = A.resolve_registries(ik, cfg, job.log)
         job.log("查询上游用的加速源（来自爱快 Docker 服务设置）：%s" % "、".join(registries))
@@ -1153,26 +1226,6 @@ class JobManager(object):
         if cooling:
             job.log("加速源冷却中（上一轮刚失败过，本轮排到最后）：%s"
                     % "、".join(cooling), level="warn")
-
-        # 先把要查的镜像去重列出来。顺序 = 容器顺序，结果也按这个顺序落 ——
-        # 并发查询只影响快慢，不影响页面上看到的行序和日志顺序。
-        plans, seen = [], set()
-        for c in cs:
-            image = c.get("image") or ""
-            repo, tag = A.repo_of(image), A.split_image(image)[2]
-            key = "%s:%s" % (repo, tag)
-            if key in seen:
-                continue
-            seen.add(key)
-            img = local.find(repo, tag)
-            local_ts, _src = local.pulled_at(img)
-            plans.append({
-                "container": c["name"], "repo": repo, "tag": tag, "key": key,
-                "local": local_ts or "—",
-                # 本地镜像是「哪一份内容」的唯一依据：爱快记录的镜像 ID 就是
-                # config blob 的 sha256，和上游 amd64 子清单里的 config.digest 同层。
-                "local_sig": str((img or {}).get("id") or ""),
-            })
 
         probed = self._probe_upstream(plans, registries, cfg, job)
         results = []
@@ -1236,7 +1289,11 @@ class JobManager(object):
             if st != "newer":
                 self._remember_digest(key, digest, reg)
             results.append(item)
-        job.step("query", "done", "共检查 %d 个镜像" % len(results))
+        checked = len(results)
+        results = results + skipped_results
+        job.step("query", "done", "共检查 %d 个镜像%s"
+                 % (checked, ("，跳过 %d 个豁免容器" % len(skipped_names))
+                    if skipped_names else ""))
         job.emit("check_result", results=results)
         self._save_last_check(results)
         newer = [r["container"] for r in results
@@ -1247,7 +1304,9 @@ class JobManager(object):
         if pinned:
             job.log("另有 %d 个容器锁定在固定版本 tag，latest 已更新：%s"
                     % (len(pinned), "、".join(pinned)), level="warn")
-        return True, "已检查 %d 个镜像" % len(results)
+        return True, "已检查 %d 个镜像%s" % (
+            checked, ("，跳过 %d 个豁免容器" % len(skipped_names))
+            if skipped_names else "")
 
     # -- 上游并发查询 ----------------------------------------------
     def _probe_upstream(self, plans, registries, cfg, job):
@@ -1353,19 +1412,24 @@ class JobManager(object):
         return os.path.join(self.data_dir, "last_check.json")
 
     def _save_last_check(self, results):
-        items = {}
-        for r in results:
-            items[r["image"]] = {"status": r["status"], "digest": r.get("digest", ""),
-                                 "registry": r.get("registry", ""), "local": r.get("local", ""),
-                                 "pinned": r.get("pinned", ""),
-                                 "newer_tag": r.get("newer_tag", ""),
-                                 "local_id": r.get("local_id", ""),
-                                 "upstream_id": r.get("upstream_id", ""),
-                                 "basis": r.get("basis", "")}
-        payload = {"checked_at": time.time(),
-                   "at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
-                   "items": items}
+        # 合并而不是整表覆盖：自动检测跳过的豁免容器、或本次没选中的容器，
+        # 要保留上次（可能是手动）检测结论，不能被一轮自动检测抹掉。
+        # skipped 结果本身不落盘覆盖，只更新 checked_at（autocheck 新鲜度）。
         with _persist_lock:
+            items = dict((self.last_check() or {}).get("items") or {})
+            for r in results:
+                if r.get("status") == "skipped":
+                    continue
+                items[r["image"]] = {"status": r["status"], "digest": r.get("digest", ""),
+                                     "registry": r.get("registry", ""), "local": r.get("local", ""),
+                                     "pinned": r.get("pinned", ""),
+                                     "newer_tag": r.get("newer_tag", ""),
+                                     "local_id": r.get("local_id", ""),
+                                     "upstream_id": r.get("upstream_id", ""),
+                                     "basis": r.get("basis", "")}
+            payload = {"checked_at": time.time(),
+                       "at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "items": items}
             try:
                 tmp = self._last_check_path() + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:

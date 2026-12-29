@@ -45,7 +45,7 @@
 | 页面 | 内容 |
 |---|---|
 | **概览** | 容器数、镜像数、可更新数、Docker 磁盘占用；资源占用 TOP；最近任务与最近操作 |
-| **容器** | 列表（镜像 / 状态 / CPU / 内存 / 上游版本）；搜索与筛选；启动、停止、重启、日志、详情、选版本、更新、删除；新建容器 |
+| **容器** | 列表（镜像 / 状态 / CPU / 内存 / 上游版本）；搜索与筛选；启动、停止、重启、日志、详情、选版本、更新、删除；新建容器；每行可关「自动检测」（检测豁免名单） |
 | **镜像** | 本地镜像（大小、拉取时间、被哪些容器使用）；在线搜索并拉取；被占用的镜像拒绝删除 |
 | **网络** | 子网、网关、成员容器；新建网络；还有容器在用就不能删 |
 | **编排** | Compose 项目列表与日志；启动、停止、重启、清理；新建项目 |
@@ -77,8 +77,8 @@ services:
       IKUAI_URL: "192.168.123.1"    # 爱快后台地址，只写 IP 也行
       IKUAI_USER: "admin"
       IKUAI_PASS: "你的爱快密码"
-      AUTH_USER: "admin"            # 网页登录账号；留空 = 不认证（仅限内网）
-      AUTH_PASS: "你的网页访问密码"
+      AUTH_USER: "admin"            # 网页登录账号（与 AUTH_PASS 必须成对设置）
+      AUTH_PASS: "你的网页访问密码"  # 必须改成自己设的强密码；照抄占位符会被拒绝登录
       PULL_TIMEOUT: "1800"          # 等镜像下载的最长秒数，大镜像给足
       TZ: "Asia/Shanghai"
     volumes:
@@ -108,7 +108,8 @@ docker compose logs -f              # 看到启动横幅即成功
 |---|---|---|
 | `IKUAI_URL` | — | 爱快后台地址，`192.168.123.1` 或 `https://192.168.123.1` |
 | `IKUAI_USER` / `IKUAI_PASS` | — | 爱快登录账号密码（必填） |
-| `AUTH_USER` / `AUTH_PASS` | — | 网页登录账号密码；`AUTH_USER` 留空 = 不认证 |
+| `AUTH_USER` / `AUTH_PASS` | — | 网页登录账号密码，必须成对设置；只设一个或密码是文档占位符时 fail-closed 拒绝一切登录。compose 里 `AUTH_PASS` 必填、无默认值 |
+| `WEB_BIND` | `0.0.0.0` | compose 端口绑定地址；反代与本服务同宿主机时可设 `127.0.0.1` 只让本机反代访问 |
 | `WEB_PORT` | `8088` | 容器内监听端口 |
 | `PULL_TIMEOUT` | `900` | 等镜像下载完成的秒数；页面设置里改过的优先 |
 | `HTTP_TIMEOUT` | `20` | 单次访问爱快接口的超时 |
@@ -170,6 +171,11 @@ docker compose logs -f              # 看到启动横幅即成功
 频率支持「每隔 N 分钟」（360 = 6 小时，1440 = 1 天）或「每天 HH:MM」。
 同一时刻只允许一个更新任务，撞上就记一条「已跳过」，不排队堆积；演练开着时定时任务也只演练。
 
+**检测豁免名单**：容器行「上游」列的「自动检测」开关关掉后，该容器不参与页面打开时的
+自动检测、也不参与定时「只检测」（名单存在 `settings.json` 的 `check_exclude`，界面显示
+「已跳过」，不计入未确认数）。手动点「检查更新」、定时任务「立即执行」和定时自动更新的
+显式目标不受豁免影响。
+
 ### 任务通知
 
 定时任务多在凌晨跑，跑完可以推到外面：填 `NOTIFY_WEBHOOK_URL`（通用 webhook，POST 一段 JSON）或
@@ -192,7 +198,7 @@ http://飞牛IP:3001/?autocheck=0                         关掉「打开页面�
 
 开了 `AUTH_USER` / `AUTH_PASS` 后是标准登录页（不是浏览器原生弹框），密码管理器能识别、保存、自动填充。
 登录状态保持 7 天，签名 cookie（`HttpOnly` + `SameSite=Lax`）；改密码会让所有已发出的登录态立即失效；
-同一来源连错 5 次锁定 60 秒。`curl` 仍可用 `-u 账号:密码` 走 Basic。
+同一来源连错 5 次锁定 60 秒，Basic 失败与表单共用同一限流表。`curl` 仍可用 `-u 账号:密码` 走 Basic。
 
 ---
 
@@ -246,8 +252,8 @@ http://飞牛IP:3001/?autocheck=0                         关掉「打开页面�
 
 ## 安全
 
-- **务必设 `AUTH_PASS`**：这个页面持有路由器凭据，未认证等于把路由器操作权限开放给整个局域网；
-- **不要映射到公网**，只在内网用；
+- **务必设强 `AUTH_PASS`**（建议 12 位以上，短密码启动会告警）：这个页面持有路由器凭据，未认证等于把路由器操作权限开放给整个局域网；compose 已把 `AUTH_PASS` / `IKUAI_PASS` 改为必填，照抄文档占位符会被 fail-closed 拒绝登录；
+- **不要直接映射到公网**；必须经反代暴露时确保反代走 HTTPS、密码足够长，反代同宿主机时可用 `WEB_BIND=127.0.0.1` 收窄端口绑定；
 - 容器以非 root（`appuser`）运行，不挂 `docker.sock`，不需要特权；日志里密码字段自动打码；
 - 审计与通知都不下发明文凭据：`env`、密码类字段统一 `***`，webhook 的完整 URL / token 只留在容器里。
 
@@ -274,9 +280,9 @@ http://飞牛IP:3001/?autocheck=0                         关掉「打开页面�
 零依赖：Python 标准库 + 原生 JS，没有 pip 包、没有前端构建。
 
 ```bash
-python _test/test_webapp.py          # 后端 313 项：假爱快 + 真 server，端到端断言
+python _test/test_webapp.py          # 后端 356 项：假爱快 + 真 server，端到端断言
 node _test/test_frontend.js          # 前端 24 项：自动刷新时序（DOM 桩跑真 app.js）
-node _test/test_frontend_ux.js       # 前端 56 项：概览条 / 确认框 / 自动检测 / 轻提示
+node _test/test_frontend_ux.js       # 前端 63 项：概览条 / 确认框 / 自动检测 / 轻提示
 ```
 
 前端那套约 30 秒 —— 用 `?autorefresh=5` 把间隔压到 5 秒，真实等待定时器触发，不是假装睡眠。
@@ -284,7 +290,7 @@ node _test/test_frontend_ux.js       # 前端 56 项：概览条 / 确认框 / �
 CI（`.github/workflows/ci.yml`）三关串行：
 
 ```
-① test    后端 313 + 前端 24 + 56，挂了就不产出镜像
+① test    后端 356 + 前端 24 + 63，挂了就不产出镜像
 ② build   构建并推 ghcr.io（PR 只构建；main 推 latest + sha-xxxxxxx；v* tag 推语义版本）
 ③ smoke   真拉起来跑：/api/health、首页与静态资源、关键控件与深色样式、
           容器自带 healthcheck、非 root 运行，再起一个开了认证的实例验证登录页与会话 cookie
@@ -320,7 +326,7 @@ webapp/
     └── static/             index.html · style.css · app.js
 ```
 
-`/data` 里是 `settings.json`（超时 + 定时任务）、`state.json`（digest 基准）、`last_check.json`（上次检测结果）、
+`/data` 里是 `settings.json`（超时 + 定时任务 + 检测豁免名单）、`state.json`（digest 基准）、`last_check.json`（上次检测结果）、
 `history.json`（执行历史）、`audit.json`（审计）。都是可再生元数据，删掉只会丢历史和定时任务配置。
 
 同仓库还有：

@@ -4,11 +4,20 @@
 
 从 .env 读访问认证（不回显），然后通过 127.0.0.1:3001 调本工具的 API：
 读取设置 → 新建定时任务 → 立即执行一次 → 打印六步/三步结果。
+
+⚠ 这是真机写操作脚本（会新建定时任务并立即执行）：
+不带 --go 只打印将做什么，不读 .env、不发任何请求。
 """
 import base64
 import json
+import sys
 import time
 import urllib.request
+
+if "--go" not in sys.argv:
+    print("（只读模式，未执行：将通过 http://127.0.0.1:3001 读取设置、"
+          "新建「每天 04:00 仅检测」定时任务并立即执行一次。加 --go 才真的执行。）")
+    sys.exit(0)
 
 ENV_PATH = "/vol1/1000/docker/webapp/.env"
 BASE = "http://127.0.0.1:3001"

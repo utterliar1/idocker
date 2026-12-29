@@ -166,7 +166,7 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
 .switch { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-2); cursor: pointer; }
 .switch input { display: none; }
 .switch-track {
-  width: 32px; height: 18px; border-radius: 20px; background: var(--line-strong);
+  flex: 0 0 32px; width: 32px; min-width: 32px; height: 18px; border-radius: 20px; background: var(--line-strong);
   position: relative; transition: background .15s;
 }
 .switch-track::after {
@@ -174,8 +174,10 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
   border-radius: 50%; background: #fff; transition: transform .15s;
   box-shadow: 0 1px 2px rgba(0,0,0,.2);
 }
-.switch input:checked + .switch-track { background: var(--accent); }
-.switch input:checked + .switch-track::after { transform: translateX(14px); }
+.switch input:checked + .switch-track,
+.mini-switch input:checked + .switch-track { background: var(--accent); }
+.switch input:checked + .switch-track::after,
+.mini-switch input:checked + .switch-track::after { transform: translateX(14px); }
 
 /* ---------------- 卡片 / 统计 ---------------- */
 .card {
@@ -272,6 +274,9 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
 .badge.auto { color: var(--accent); background: var(--accent-weak); border-color: #dcdcfb; }
 .badge.running { color: var(--accent); background: var(--accent-weak); border-color: #dcdcfb; }
 .badge.gray { color: var(--text-3); }
+.ct-autocheck { display: flex; align-items: center; gap: 6px; margin-top: 5px;
+  font-size: 11.5px; color: var(--text-3); white-space: nowrap; }
+.ct-autocheck > span { flex: 0 0 auto; }
 
 .chip {
   display: inline-block; font-family: var(--mono); font-size: 11px;
@@ -512,10 +517,11 @@ select.input { cursor: pointer; }
 .toast.warn { background: #8a5a00; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 
-.mini-switch input { width: 32px; height: 18px; appearance: none; background: var(--line-strong); border-radius: 20px; position: relative; cursor: pointer; transition: background .15s; }
-.mini-switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
-.mini-switch input:checked { background: var(--accent); }
-.mini-switch input:checked::after { transform: translateX(14px); }
+/* 与顶部「演练」开关同一结构：隐藏 input + span.switch-track 轨道，
+   圆钮是轨道的 ::after。不要拿 checkbox 本身当轨道——iOS Safari 对
+   checkbox 伪元素的定位不可靠，圆钮会纵向偏离轨道中心。 */
+.mini-switch { display: inline-flex; flex: 0 0 auto; align-items: center; cursor: pointer; }
+.mini-switch input { display: none; }
 
 .foot {
   display: flex; align-items: center; justify-content: space-between;

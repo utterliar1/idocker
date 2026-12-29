@@ -90,6 +90,9 @@ class Scheduler(threading.Thread):
                 item.get("tag") or None,
                 auto=True,
                 schedule_id=sid,
+                # 定时「只检测」是自动检测，套豁免名单；自动更新的显式目标不受影响
+                check_exclude=(self.store.check_exclude()
+                               if item["mode"] == "check" else None),
             )
         except Exception as e:                          # noqa: BLE001
             self.store.mark_result(sid, "fail", str(e))

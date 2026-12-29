@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""只读诊断（除 install 本身外不改任何东西）：
+"""诊断脚本（install 本身是真机写操作）：
 问爱快「下 vaultwarden/server:latest」，把它的原始回应打出来，
 并回查本地镜像条目、容器占用关系、tag 匹配结果。
 
 凭据从工作区 .env 读，绝不回显。
+⚠ 不带 --go 只打印将做什么，不读 .env、不登录、不下发 install。
 """
 import os
 import sys
+
+if "--go" not in sys.argv:
+    print("（只读模式，未执行：将登录爱快回查 vaultwarden 条目，并下发 "
+          "docker_image install vaultwarden/server:latest。加 --go 才真的执行。）")
+    sys.exit(0)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)

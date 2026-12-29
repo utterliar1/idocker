@@ -1,8 +1,9 @@
 /* =====================================================================
  * 爱快 API 抓包脚本  (capture-ikuai-api.js)
  * ---------------------------------------------------------------------
- * 用途：把爱快后台发往 /Action/ 的所有请求完整记录下来，导出成 JSON，
- *       供 ikuai_docker_updater.py 当作接口模板使用。
+ * 用途：把爱快后台发往 /Action/ 的请求记录下来，导出成 JSON 供人工
+ *       分析接口形状。记录前会对密码 / token / cookie 类字段脱敏，
+ *       导出文件仍应视为敏感文件（已加入 .gitignore，不要入库或外发）。
  *
  * 用法：
  *   1. 浏览器登录爱快后台（4.0 / 3.7 都适用）
@@ -13,10 +14,7 @@
  *        容器列表 → 停止、删除旧容器
  *        容器列表 → 新建容器（配置和原来一样），保存并启用
  *   5. 回到 Console 执行：  __IKUAI_CAP__.dump()
- *      → 自动下载 ikuai-api-capture.json
- *   6. 把下载到的 JSON 放到本工具目录，执行：
- *        python ikuai_docker_updater.py learn ikuai-api-capture.json
- *      → 自动生成 config.json 的接口模板
+ *      → 自动下载 ikuai-api-capture.json（已脱敏，仅供人工对照接口）
  * ===================================================================== */
 (function () {
   if (window.__IKUAI_CAP__) {
@@ -26,6 +24,53 @@
 
   var records = [];
   var PREFIX = "/Action/";
+
+  /* ---- 脱敏：记录与打印前一律打码，绝不落明文凭据 ----
+   * 登录 body 里有 passwd(md5) 与 pass(base64("salt_11"+明文)，可逆)，
+   * 请求头里可能有 Authorization / Cookie。旧版原样记录并导出，
+   * 文件又不在 .gitignore 里，一次误提交就把路由器密码送进仓库。 */
+  var SENSITIVE_KEY = /(pass|passwd|password|pwd|token|secret|authorization|cookie|sess|session|credential)/i;
+  var MASK = "***";
+
+  function sanitizeValue(key, value) {
+    if (SENSITIVE_KEY.test(String(key || ""))) return MASK;
+    if (Array.isArray(value)) {
+      return value.map(function (v) { return sanitizeValue("", v); });
+    }
+    if (value && typeof value === "object") {
+      var out = {};
+      Object.keys(value).forEach(function (k) { out[k] = sanitizeValue(k, value[k]); });
+      return out;
+    }
+    return value;
+  }
+
+  function sanitizeHeaders(headers) {
+    var out = {};
+    Object.keys(headers || {}).forEach(function (k) {
+      out[k] = SENSITIVE_KEY.test(k) ? MASK : headers[k];
+    });
+    return out;
+  }
+
+  function sanitizeBody(body) {
+    if (body === undefined || body === null) return null;
+    var text = String(body);
+    try {
+      return JSON.stringify(sanitizeValue("", JSON.parse(text)));
+    } catch (e) {
+      // 非 JSON（表单编码等）：按 key=value / "key":"value" 形状打码
+      return text
+        .replace(/("(?:[^"]*(?:pass|passwd|password|pwd|token|secret|authorization|cookie|sess|session|credential)[^"]*)"\s*:\s*")[^"]*(")/gi, "$1" + MASK + "$2")
+        .replace(/((?:^|[&;])[^=&;]*(?:pass|passwd|password|pwd|token|secret|authorization|cookie|sess|session|credential)[^=&;]*=)[^&;]*/gi, "$1" + MASK);
+    }
+  }
+
+  function sanitizeUrl(url) {
+    return String(url || "").replace(
+      /([?&][^=&]*(?:pass|passwd|password|pwd|token|secret|authorization|cookie|sess|session|credential)[^=&]*=)[^&]*/gi,
+      "$1" + MASK);
+  }
 
   function pickHeaders(h) {
     var out = {};
@@ -45,17 +90,18 @@
   function record(url, method, headers, body) {
     var u = String(url || "");
     if (u.indexOf(PREFIX) === -1) return;
-    records.push({
-      url: u,
+    var clean = {
+      url: sanitizeUrl(u),
       method: String(method || "POST").toUpperCase(),
-      headers: headers || {},
-      body: body === undefined || body === null ? null : String(body),
+      headers: sanitizeHeaders(headers || {}),
+      body: sanitizeBody(body),
       time: Date.now()
-    });
+    };
+    records.push(clean);
     console.log(
-      "%c[iKuai #" + records.length + "]%c " + method + " " + u,
+      "%c[iKuai #" + records.length + "]%c " + clean.method + " " + clean.url,
       "color:#0a0;font-weight:bold", "color:inherit",
-      body ? "\n   " + String(body).slice(0, 500) : ""
+      clean.body ? "\n   " + String(clean.body).slice(0, 500) : ""
     );
   }
 

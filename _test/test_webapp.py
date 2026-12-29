@@ -597,8 +597,72 @@ ok("空密码 Basic 也不放行",
 os.environ["AUTH_PASS"] = "s3cret-pw"
 server._login_fails.clear()
 
+# 高-7：Basic 失败与表单共用限流表，猜满后正确密码也先挡住
+for _ in range(server.LOGIN_MAX_FAILS):
+    raw_req("/api/health", basic=("admin", "guess"))
+ok("Basic 连错达上限后锁定，正确 Basic 也先挡住",
+   raw_req("/api/health", basic=("admin", "s3cret-pw"))[0] == 401)
+_code, _, _b = raw_req("/api/login",
+                       form={"username": "admin", "password": "s3cret-pw", "next": "/"})
+ok("Basic 失败计入表单同一限流表（表单正确密码也被锁）",
+   _code == 401 and "次数过多" in _b, (_code, _b[:60]))
+server._login_fails.clear()
+ok("解除锁定后 Basic 恢复可用",
+   raw_req("/api/health", basic=("admin", "s3cret-pw"))[0] == 200)
+
+# 低-1：cookie 签名含非 ASCII 不抛异常，按未登录处理
+_bad_token = base64.urlsafe_b64encode(
+    "admin|9999999999|签名éé".encode("utf-8")).decode()
+try:
+    _bad_cookie_code = raw_req("/api/health",
+                               cookie="idocker_session=" + _bad_token)[0]
+except Exception:
+    _bad_cookie_code = None
+ok("非 ASCII 签名 cookie 不通过且不掐连接", _bad_cookie_code == 401,
+   _bad_cookie_code)
+try:
+    _bad_token_user = server.read_session_token(_bad_token)
+except Exception:
+    _bad_token_user = "raised"
+ok("read_session_token 对非 ASCII 签名返回 None", _bad_token_user is None,
+   _bad_token_user)
+
+# 高-6：只设 AUTH_PASS、漏设 AUTH_USER 必须 fail-closed（旧代码全开）
+server._login_fails.clear()
+os.environ.pop("AUTH_USER", None)
+os.environ["AUTH_PASS"] = "s3cret-pw"
+ok("只设密码不设账号时接口不全开", raw_req("/api/health")[0] == 401)
+ok("只设密码时空账号+正确密码也不能登录",
+   raw_req("/api/login", form={"username": "", "password": "s3cret-pw",
+                               "next": "/"})[0] == 401)
+ok("只设密码时启动警告点名 AUTH_USER",
+   any("AUTH_USER" in w for w in getattr(server, "auth_warnings", lambda: [])()), getattr(server, "auth_warnings", lambda: [])())
+
+# 高-5：占位符密码 fail-closed，照抄文档不能登录
+server._login_fails.clear()
+os.environ["AUTH_USER"] = "admin"
+os.environ["AUTH_PASS"] = "请改成访问密码"
+ok("占位符密码 Basic 不能登录",
+   raw_req("/api/health", basic=("admin", "请改成访问密码"))[0] == 401)
+ok("占位符密码表单不能登录",
+   raw_req("/api/login", form={"username": "admin", "password": "请改成访问密码",
+                               "next": "/"})[0] == 401)
+ok("占位符密码启动警告点名占位符",
+   any("占位符" in w for w in getattr(server, "auth_warnings", lambda: [])()), getattr(server, "auth_warnings", lambda: [])())
+server._login_fails.clear()
+os.environ["AUTH_PASS"] = "short"
+ok("短密码只告警不拒绝（升级不锁人）",
+   raw_req("/api/health", basic=("admin", "short"))[0] == 200
+   and any("长度不足" in w for w in getattr(server, "auth_warnings", lambda: [])()))
+server._login_fails.clear()
+os.environ["AUTH_PASS"] = "s3cret-pw-long-enough"
+ok("强密码无认证警告", getattr(server, "auth_warnings", lambda: [])() == [], getattr(server, "auth_warnings", lambda: [])())
+server._login_fails.clear()
+
 os.environ.pop("AUTH_USER", None)
 os.environ.pop("AUTH_PASS", None)
+ok("认证全关时启动警告醒目提示",
+   any("未开启" in w for w in getattr(server, "auth_warnings", lambda: [])()), getattr(server, "auth_warnings", lambda: [])())
 
 print("\n=== 18. 多标签镜像：等待下载必须能识别逗号分隔 tag ===")
 # 爱快镜像条目的 tag 实测是逗号分隔多标签（如 "1.37.3,latest"）。wait_for_image
@@ -636,9 +700,34 @@ ok("并发写 %d 条一个都不丢" % _STATE_KEYS, len(_have) == _STATE_KEYS,
 print("\n=== 20. 手动「干跑」不再污染全局（定时任务不会被悄悄变空跑）===")
 server.CFG["dry_run"] = False
 mock_router.FAKE.update_calls = []
+mock_router.FAKE.install_calls = []
 d, _ = req("/api/update", {"containers": ["clash"], "dry_run": True})
 _j20 = wait_job(d["job_id"])
 ok("干跑任务本身没有真的改容器", len(mock_router.FAKE.update_calls) == 0)
+# 高-1 回归：环境 DRY_RUN=0 时手动勾演练，install 也绝不能下发
+# （旧代码干跑分支在 install 之后，演练会真实拉镜像）
+ok("手动演练未下发 install（环境 DRY_RUN=0）",
+   len(mock_router.FAKE.install_calls) == 0, mock_router.FAKE.install_calls)
+ok("演练日志如实说明未下发下载",
+   any("未下发镜像下载" in (e.get("message") or "")
+       for e in server.MANAGER.jobs[d["job_id"]].events
+       if e.get("type") == "log"))
+# 实例级开关双向：call() 只认注入值，不认全局 cfg
+try:
+    _ik_dry = A.IKuai(dict(server.CFG, dry_run=False), A.Ctx(), dry_run=True)
+    _ik_dry._post = lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry 实例不应发请求"))
+    _dry_blocked = _ik_dry.call("docker_image", "install", {}).get("_dry_run") is True
+except Exception:
+    _dry_blocked = False
+ok("IKuai(dry_run=True) 拦截写操作（cfg 为 False 也不放行）", _dry_blocked)
+try:
+    _ik_live = A.IKuai(dict(server.CFG, dry_run=True), A.Ctx(), dry_run=False)
+    _ik_live._post = lambda path, payload: {"code": 0}
+    _live_sent = (_ik_live.call("docker_image", "install", {}).get("code") == 0
+                  and not _ik_live.call("docker_image", "install", {}).get("_dry_run"))
+except Exception:
+    _live_sent = False
+ok("IKuai(dry_run=False) 真实下发（cfg 为 True 也不误拦）", _live_sent)
 ok("干跑后全局配置没有被写脏（仍为 False）", server.CFG["dry_run"] is False,
    server.CFG["dry_run"])
 # 紧接着一次「不带 dry 字段」的更新（等同定时任务），必须真的执行
@@ -1723,6 +1812,7 @@ _d48j, _c48j = req("/api/server/mirrors",
 ok("保存加速源并回读", _c48j == 200
    and _d48j["data"]["mirrors"] == ["https://docker.1ms.run", "https://hub.rat.dev"],
    _d48j)
+mock_router.FAKE.mirrors = ["http://127.0.0.1:%d" % PORT]   # 恢复 mock 源，后续检测不连真实加速源
 ok("save 是全量覆盖（工作盘等字段被原样回填）",
    mock_router.FAKE.server_saved
    and mock_router.FAKE.server_saved[-1]["workdisk"] == "docker",
@@ -1937,6 +2027,127 @@ ok("不会把 -alpine 变体当成更新", _it50.get("newer_tag") != "1.37.4-alp
 
 # 恢复了标签集，别影响后续用例
 mock_router.FAKE.tags = _old_tags50
+
+print("\n=== 51. 第一批：真机脚本 --go 门 / compose 必填密码 / 抓包忽略 ===")
+import subprocess as _sp
+_ROOT51 = os.path.dirname(HERE)
+for _script in ("do_update.py", "fnos_acceptance.py", "probe_install_shapes.py",
+                "probe_pin_switch.py", "probe_pull.py"):
+    _env51 = {k: v for k, v in os.environ.items()
+              if not k.startswith(("AUTH_", "IKUAI_"))}
+    _r51 = _sp.run([sys.executable, os.path.join(HERE, _script)],
+                   capture_output=True, text=True, timeout=30,
+                   cwd=_ROOT51, env=_env51)
+    ok("%s 无 --go 时只打印不执行" % _script,
+       _r51.returncode == 0 and "--go" in _r51.stdout
+       and "未执行" in _r51.stdout and "Traceback" not in _r51.stderr,
+       (_r51.returncode, _r51.stdout[:120], _r51.stderr[:200]))
+_compose51 = open(os.path.join(_ROOT51, "webapp", "docker-compose.yml"),
+                  encoding="utf-8").read()
+ok("compose AUTH_PASS 必填无默认值", "${AUTH_PASS:?" in _compose51)
+ok("compose IKUAI_PASS 必填无默认值", "${IKUAI_PASS:?" in _compose51)
+ok("compose 不再内置占位符密码",
+   "请改成访问密码" not in _compose51 and "请改成你的密码" not in _compose51)
+ok("compose 提供 WEB_BIND 绑定选项", "${WEB_BIND:-0.0.0.0}" in _compose51)
+_gitignore51 = open(os.path.join(_ROOT51, ".gitignore"), encoding="utf-8").read()
+ok("抓包导出文件在 .gitignore 里", "*-capture.json" in _gitignore51)
+
+
+print("\n=== 52. 检测豁免名单：自动跳过、手动照查、全豁免不打 registry ===")
+# 旧 settings.json 没有 check_exclude 字段 → 默认空名单
+import store as _store52
+_tmp52 = tempfile.mkdtemp(prefix="ikuai-store52-")
+with open(os.path.join(_tmp52, "settings.json"), "w", encoding="utf-8") as _f:
+    json.dump({"pull_timeout": 900, "schedules": []}, _f)
+_st52 = _store52.Store(os.path.join(_tmp52, "settings.json"))
+ok("旧 settings 无豁免字段时默认空名单", _st52.check_exclude() == [])
+ok("豁免名单归一化去重保序",
+   _st52.set_check_exclude([" clash ", "clash", "", "lucky"]) == ["clash", "lucky"])
+shutil.rmtree(_tmp52, ignore_errors=True)
+
+_d52, _ = req("/api/settings")
+ok("settings 下发豁免名单（初始为空）", _d52["data"].get("check_exclude") == [])
+_d52, _ = req("/api/settings", {"check_exclude": {"name": "clash", "excluded": True}})
+ok("开关保存豁免 clash", _d52["data"].get("check_exclude") == ["clash"], _d52["data"])
+_d52, _ = req("/api/settings")
+ok("豁免名单刷新后保持", _d52["data"].get("check_exclude") == ["clash"])
+with open(os.path.join(DATA, "settings.json"), encoding="utf-8") as _f:
+    ok("豁免名单落盘 settings.json", json.load(_f).get("check_exclude") == ["clash"])
+
+# 先手动全查一轮建立 last_check 基线，再数 registry 查询
+_d52, _ = req("/api/check", {})
+wait_job(_d52["job_id"])
+_items52 = dict((server.MANAGER.last_check() or {}).get("items") or {})
+ok("手动检测查了豁免容器 clash", "dreamacro/clash:latest" in _items52, list(_items52))
+_queried52 = []
+_orig_probe52 = _A.remote_platform_digest
+def _counting_probe52(registries, repo, tag, ctx, timeout):
+    _queried52.append(repo)
+    return _orig_probe52(registries, repo, tag, ctx, timeout)
+_A.remote_platform_digest = _counting_probe52
+try:
+    _d52, _ = req("/api/check", {"auto": True})
+    _job52 = wait_job(_d52["job_id"])
+    ok("自动检测不查豁免容器", "dreamacro/clash" not in _queried52, _queried52)
+    ok("自动检测仍查未豁免容器", "vaultwarden/server" in _queried52, _queried52)
+    ok("自动检测任务带后端豁免快照", _job52.get("check_exclude") == ["clash"], _job52)
+    ok("自动检测结果明说跳过", "跳过 1 个豁免容器" in (_job52.get("message") or ""), _job52)
+    _items52b = (server.MANAGER.last_check() or {}).get("items") or {}
+    ok("自动检测不抹掉豁免容器的上次结论",
+       _items52b.get("dreamacro/clash:latest") == _items52.get("dreamacro/clash:latest"),
+       _items52b.get("dreamacro/clash:latest"))
+
+    _queried52[:] = []
+    _d52, _ = req("/api/check", {})
+    wait_job(_d52["job_id"])
+    ok("手动检测不受豁免影响（两个都查）",
+       "dreamacro/clash" in _queried52 and "vaultwarden/server" in _queried52, _queried52)
+
+    # 定时「只检测」目标全豁免 → 正常完成、不打 registry
+    _d52, _ = req("/api/schedules", {"action": "save", "item": {
+        "name": "豁免检测52", "mode": "check", "targets": ["clash"], "every": 360}})
+    _sid52 = [x["id"] for x in _d52["data"]["schedules"] if x["name"] == "豁免检测52"][0]
+    _queried52[:] = []
+    from scheduler import Scheduler as _Sched52
+    _Sched52(server.STORE, server.MANAGER)._fire(server.STORE.get_schedule(_sid52), time.time())
+    _job52 = wait_job(server.STORE.get_schedule(_sid52)["last_job"])
+    ok("定时检测目标全豁免时正常完成", _job52.get("ok") is True, _job52)
+    ok("定时检测全豁免不打 registry", _queried52 == [], _queried52)
+    ok("定时检测全豁免明说跳过", "已跳过 1 个豁免容器" in (_job52.get("message") or ""), _job52)
+
+    # 「立即执行」算手动：同一条定时检测也照查豁免容器
+    _queried52[:] = []
+    _d52, _ = req("/api/schedules", {"action": "run", "id": _sid52})
+    wait_job(_d52["data"]["job_id"])
+    ok("立即执行算手动、照查豁免容器", "dreamacro/clash" in _queried52, _queried52)
+    req("/api/schedules", {"action": "delete", "id": _sid52})
+
+    # 全部豁免的页面 autocheck 同样不打 registry
+    req("/api/settings", {"check_exclude": ["clash", "vaultwarden"]})
+    _queried52[:] = []
+    _d52, _ = req("/api/check", {"auto": True})
+    _job52 = wait_job(_d52["job_id"])
+    ok("全部豁免时自动检测正常完成且不打 registry",
+       _job52.get("ok") is True and _queried52 == [], (_job52, _queried52))
+    ok("全部豁免时明说跳过 2 个", "已跳过 2 个豁免容器" in (_job52.get("message") or ""), _job52)
+finally:
+    _A.remote_platform_digest = _orig_probe52
+    req("/api/settings", {"check_exclude": []})
+
+# 定时自动更新不套豁免名单（桩 manager 只看传参，不真跑更新）
+class _Mgr52(object):
+    def is_busy(self):
+        return False
+    def create(self, *a, **kw):
+        self.kw = kw
+        class _J(object):
+            id = "stub52"
+        return _J()
+_mgr52 = _Mgr52()
+_Sched52(server.STORE, _mgr52)._fire(
+    {"id": "x52", "name": "更新52", "mode": "update", "targets": ["clash"],
+     "tag": "", "every": 360, "at": "03:30", "next_run": 0}, time.time())
+ok("定时自动更新不套豁免名单", _mgr52.kw.get("check_exclude") is None, _mgr52.kw)
 
 # ---- 收尾：把还在跑的任务等完、把两个 HTTP 服务关掉再退出 ----
 # 否则守护线程会在解释器最终化时被硬杀，容易在退出阶段炸掉（CI 上实测 exit 139，

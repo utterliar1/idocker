@@ -44,11 +44,11 @@
 | `ikuai_docker_updater.py` | 主程序，纯标准库无需安装依赖 |
 | `API_REFERENCE.md` | 爱快 4.0 Docker 接口完整参考（实测） |
 | `mine_ikuai_api.py` | 接口挖掘工具，固件升级后用来重新提取接口 |
-| `capture-ikuai-api.js` | 浏览器抓包脚本（3.7 或接口大改时的兜底手段） |
+| `capture-ikuai-api.js` | 浏览器抓包脚本（记录前脱敏，导出文件已 gitignore，仍按敏感文件处理） |
 | `config.example.json` | 可选配置（默认直接读 `.env`，不需要它） |
 | `state.json` | 自动生成，记录上次检测到的上游 digest（已 gitignore） |
 | `webapp/` | **Web 管理台**（容器 / 镜像 / 网络 / 编排 / 定时任务 / 审计 + 六步更新流程），Docker / 飞牛部署用，见 `webapp/README.md` |
-| `_test/` | 本地回归测试（假爱快 + DOM 桩，零依赖），CI 里跑的就是它 |
+| `_test/` | 本地回归测试（假爱快 + DOM 桩，零依赖，CI 跑 `test_webapp.py` / `test_frontend*.js`）；其余 `probe_*` / `do_update.py` 等是真机脚本，默认只打印将做什么、加 `--go` 才执行 |
 | `deploy_webapp.py` | 一键把 `webapp/` 同步到飞牛并重建容器 |
 | `.github/workflows/ci.yml` | CI：验证 → 构建推 ghcr.io → 冒烟测试 |
 

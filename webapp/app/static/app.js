@@ -25,6 +25,7 @@
     progress: { current: 0, total: 0 },
     target: null,        // 当前正在选版本的容器
     settings: {},        // 下载超时 + 定时任务 + 通知
+    checkExclude: [],    // 检测豁免名单（容器名），自动检测时跳过
     setInited: false,
     setNotify: "fail",   // 设置弹窗里选的通知时机（off / fail / always）
     scEdit: null,        // 正在编辑的定时任务（null = 新建）
@@ -307,8 +308,10 @@
     $("statImages").textContent = $("navImgCount").textContent || "—";
     $("statImagesSub").textContent = state.mirrors.length + " 个加速源";
     $("statUpdates").textContent = state.checkTs ? newer : "—";
+    var skippedCt = state.containers.filter(isCheckExcluded).length;
     $("statUpdatesSub").textContent = state.checkTs
-      ? (newer ? "点「容器」页可一键更新" : "全部已是最新")
+      ? (newer ? "点「容器」页可一键更新"
+         : (skippedCt ? "检测范围内已是最新 · " + skippedCt + " 个跳过" : "全部已是最新"))
       : "尚未检测";
     $("statsAt").textContent = state.lastRefresh ? ("刷新于 " + fmtClock(state.lastRefresh)) : "";
 
@@ -391,10 +394,18 @@
      二、容器
      ============================================================ */
   function checkKey(c) { return (c.repo || "") + ":" + (c.tag || ""); }
-  function checkStatusOf(c) { return state.checkMap[checkKey(c)] || "unknown"; }
-  function pinStatusOf(c) { return state.pinMap[checkKey(c)] || ""; }
+  function isCheckExcluded(c) {
+    return state.checkExclude.indexOf(c && c.name) >= 0;
+  }
+  function checkStatusOf(c) {
+    // 豁免容器一律显示「已跳过」，哪怕上次手动检测留了结论 —— 免得概览
+    // 还把它算进可更新/未确认。手动检测的结论仍在 checkMap 里，取消豁免即恢复。
+    if (isCheckExcluded(c)) return "skipped";
+    return state.checkMap[checkKey(c)] || "unknown";
+  }
+  function pinStatusOf(c) { return isCheckExcluded(c) ? "" : (state.pinMap[checkKey(c)] || ""); }
   // 上游同一条版本线上更高的版本号（例如锁在 1.37.5、上游已有 1.37.6）
-  function newTagOf(c) { return state.newTagMap[checkKey(c)] || ""; }
+  function newTagOf(c) { return isCheckExcluded(c) ? "" : (state.newTagMap[checkKey(c)] || ""); }
   function upgradableContainers() {
     return sortedContainers().filter(function (c) {
       return checkStatusOf(c) !== "newer" && !!newTagOf(c);
@@ -420,10 +431,11 @@
 
   function renderUpdBar() {
     var total = state.containers.length;
-    var newer = 0, latest = 0, failed = 0, pinned = 0, upgradable = 0;
+    var newer = 0, latest = 0, failed = 0, pinned = 0, upgradable = 0, skipped = 0;
     state.containers.forEach(function (c) {
       var k = checkStatusOf(c);
-      if (k === "newer") newer++;
+      if (k === "skipped") skipped++;
+      else if (k === "newer") newer++;
       else if (k === "latest") latest++;
       else if (k === "failed") failed++;
       if (pinStatusOf(c) === "ahead") pinned++;
@@ -479,14 +491,23 @@
       return;
     }
     hidePin();
-    if (state.checkTs && latest === total) {
+    var effective = total - skipped;
+    if (!effective) {
+      stat.className = "upd-stat";
+      stat.textContent = "全部 " + total + " 个容器都已跳过自动检测";
+      return;
+    }
+    if (state.checkTs && latest === effective) {
       stat.className = "upd-stat ok";
-      stat.textContent = "✓ 全部 " + total + " 个容器都已是最新";
+      stat.textContent = skipped
+        ? "✓ 检测的 " + effective + " 个容器都已是最新（另 " + skipped + " 个已跳过自动检测）"
+        : "✓ 全部 " + total + " 个容器都已是最新";
       return;
     }
     stat.className = "upd-stat";
     stat.textContent = state.checkTs
-      ? ("未发现新版本" + (total - latest ? "（" + (total - latest) + " 个未确认）" : ""))
+      ? ("未发现新版本" + (effective - latest ? "（" + (effective - latest) + " 个未确认）" : "")
+         + (skipped ? "（另 " + skipped + " 个已跳过自动检测）" : ""))
       : "尚未检测上游版本，点右侧「检测版本」看看有没有新版";
   }
 
@@ -548,7 +569,8 @@
         html = list.map(function (c) {
           var st = checkStatusOf(c);
           var badge = { newer: ["newer", "⬆ 有新版本"], latest: ["latest", "已是最新"],
-                        failed: ["failed", "查询失败"], running: ["running", "更新中"] }[st]
+                        failed: ["failed", "查询失败"], running: ["running", "更新中"],
+                        skipped: ["gray", "已跳过"] }[st]
                       || ["", "未检测"];
           var pin = pinStatusOf(c) === "ahead";
           var running = String(c.state) === "running";
@@ -578,7 +600,11 @@
                   badge[1] + '</span>') +
                 (pin ? ' <span class="badge pin" title="该容器锁定在固定版本 tag（' + esc(c.tag) +
                        '），不跟随 latest；上游 latest 已有更新。点「切到 latest」可改为跟随 latest">⚑ 锁定</span>'
-                     : '') + '</td>' +
+                     : '') +
+                '<div class="ct-autocheck"><label class="mini-switch" title="关掉后，页面自动检测和定时检测都会跳过这个容器；手动点「检查更新」仍会查它">' +
+                  '<input type="checkbox" class="ct-check-toggle" data-name="' + esc(c.name) + '"' +
+                  (st === "skipped" ? "" : " checked") + '><span class="switch-track"></span></label>' +
+                  '<span>自动检测</span></div></td>' +
               '<td class="r ct-acts">' +
                 (running
                   ? '<button class="btn tiny ghost ct-stop" data-name="' + esc(c.name) + '" title="停止容器">停止</button> '
@@ -621,6 +647,11 @@
         updateSelCount();
       });
     });
+    Array.prototype.forEach.call(document.querySelectorAll(".ct-check-toggle"), function (cb) {
+      cb.addEventListener("change", function () {
+        toggleCheckExclude(cb.dataset.name, !cb.checked);
+      });
+    });
     Array.prototype.forEach.call(document.querySelectorAll(".ct-upd"), function (b) {
       b.addEventListener("click", function () { startUpdate([b.dataset.name]); });
     });
@@ -646,6 +677,28 @@
     Array.prototype.forEach.call(document.querySelectorAll(".ct-del"), function (b) {
       b.addEventListener("click", function () { deleteContainer(b.dataset.name); });
     });
+  }
+
+  function toggleCheckExclude(name, excluded) {
+    var prev = state.checkExclude.slice();
+    state.checkExclude = excluded
+      ? (prev.indexOf(name) >= 0 ? prev : prev.concat([name]))
+      : prev.filter(function (n) { return n !== name; });
+    state.ctSig = "";
+    renderContainers();
+    api("/api/settings", { method: "POST",
+      body: { check_exclude: { name: name, excluded: excluded } } })
+      .then(function (j) {
+        applySettings(j.data);
+        toast(excluded ? name + " 已加入检测豁免名单，自动检测将跳过"
+                       : name + " 已恢复自动检测", "ok", 4000);
+      })
+      .catch(function (e) {
+        state.checkExclude = prev;
+        state.ctSig = "";
+        renderContainers();
+        toast("保存豁免名单失败：" + e.message, "error", 6000);
+      });
   }
 
   function bindAction(sel, action, label) {
@@ -804,7 +857,8 @@
           kv("IP", c.ipaddr || "-") +
           kv("挂载", c.mounts || "无") +
           kv("上游", checkStatusOf(c) === "newer" ? "有新版本"
-             : checkStatusOf(c) === "latest" ? "已是最新" : "未检测") +
+             : checkStatusOf(c) === "latest" ? "已是最新"
+             : checkStatusOf(c) === "skipped" ? "已跳过自动检测" : "未检测") +
           '</div>' +
           '<div class="drawer-acts">' +
             '<button class="btn small ghost" data-drawer="logs">看日志</button>' +
@@ -850,7 +904,10 @@
   function renderFlow() {
     var ol = $("flow");
     ol.innerHTML = state.flow.map(function (s, i) {
-      var st = s.state || "pending";
+      // state 直接拼进 class 属性：白名单化，异常值一律按 pending，
+      // 避免服务端/上游字段含引号时注入属性或标签。
+      var st = ["pending", "running", "done", "failed", "skipped"]
+        .indexOf(s.state) >= 0 ? s.state : "pending";
       var inner = st === "running"
         ? '<span class="mini-spin"></span>'
         : (st === "done" ? "✓" : (st === "failed" ? "✕" : (st === "skipped" ? "–" : (i + 1))));
@@ -1023,6 +1080,7 @@
     es.addEventListener("check_result", function (e) {
       var d = JSON.parse(e.data);
       (d.results || []).forEach(function (r) {
+        if (r.status === "skipped") return;   // 豁免跳过不覆盖上次手动结论
         state.checkMap[r.image] = r.status;
         if (r.pinned) state.pinMap[r.image] = r.pinned;
         else delete state.pinMap[r.image];
@@ -1073,8 +1131,11 @@
     }
     var n = updatableContainers().length;
     if (!d.ok) { toast("版本检测失败：" + (d.message || "请看执行日志"), "error", 7000); return; }
+    var skippedN = state.containers.filter(isCheckExcluded).length;
     toast(n ? ("版本检测完成：有 " + n + " 个容器可以更新")
-            : ("版本检测完成：全部 " + state.containers.length + " 个都已是最新"),
+            : ("版本检测完成：" + (skippedN
+                ? "检测的 " + (state.containers.length - skippedN) + " 个都已是最新，另 " + skippedN + " 个已跳过"
+                : "全部 " + state.containers.length + " 个都已是最新")),
           n ? "warn" : "ok", 6000);
   }
 
@@ -1152,7 +1213,7 @@
       openExec("正在检测上游版本", null);
       appendLog({ ts: Date.now() / 1000, level: "info", message: "开始检测所有容器的上游镜像版本…" });
     }
-    api("/api/check", { method: "POST", body: {} }).then(function (j) {
+    api("/api/check", { method: "POST", body: { auto: silent } }).then(function (j) {
       connect(j.job_id, silent);
     }).catch(function (e) {
       state.busy = false;
@@ -1285,15 +1346,15 @@
       state.imgSearch = { keyword: kw, page: d.page || 1, total: d.total || 0, list: d.list || [] };
       var list = state.imgSearch.list;
       $("imgSearchResult").innerHTML = list.length
-        ? '<div class="muted search-meta">共 ' + state.imgSearch.total + ' 个结果</div>' +
+        ? '<div class="muted search-meta">共 ' + esc(state.imgSearch.total) + ' 个结果</div>' +
           list.map(function (it) {
             var full = (it.namespace ? it.namespace + "/" : "") + it.name;
             return '<div class="search-item">' +
               '<div class="si-main">' +
                 '<div class="si-name mono">' + esc(full) + '</div>' +
                 '<div class="si-desc">' + esc(it.description || "无描述") + '</div>' +
-                '<div class="si-meta muted">★ ' + (it.star_count || 0) +
-                  ' · 拉取 ' + (it.pull_count || 0) +
+                '<div class="si-meta muted">★ ' + esc(it.star_count || 0) +
+                  ' · 拉取 ' + esc(it.pull_count || 0) +
                   (it.is_official ? ' · 官方' : '') + '</div>' +
               '</div>' +
               '<div class="si-act">' +
@@ -1305,7 +1366,11 @@
         : '<div class="empty">没搜到「' + esc(kw) + '」</div>';
       Array.prototype.forEach.call(document.querySelectorAll(".si-pull"), function (b) {
         b.addEventListener("click", function () {
-          var input = document.querySelector('.si-tag[data-repo="' + b.dataset.repo + '"]');
+          // 不把 repo 拼进选择器（引号即可注入/抛错）：遍历后按 dataset 比对
+          var input = null;
+          Array.prototype.forEach.call(document.querySelectorAll(".si-tag"), function (el) {
+            if (el.dataset.repo === b.dataset.repo) input = el;
+          });
           pullImage(b.dataset.repo, (input && input.value) || "latest");
         });
       });
@@ -1507,6 +1572,10 @@
      ============================================================ */
   function applySettings(s) {
     if (s && (s.schedules || s.pull_timeout != null)) state.settings = s;
+    if (s && Array.isArray(s.check_exclude)) {
+      state.checkExclude = s.check_exclude.slice();
+      if (state.containers.length) { state.ctSig = ""; renderContainers(); }
+    }
     var t = (state.settings || {}).pull_timeout;
     if (t) {
       $("scTimeout").textContent = "下载超时 " + fmtDuration(t) +
@@ -1540,7 +1609,7 @@
         '<td class="mono" data-label="下次运行">' + esc(nextRunText(s)) + '</td>' +
         '<td data-label="上次结果">' + lastResultCell(s) + '</td>' +
         '<td data-label="启用"><label class="mini-switch"><input type="checkbox" class="sc-toggle" data-id="' +
-          esc(s.id) + '"' + (s.enabled ? " checked" : "") + '></label></td>' +
+          esc(s.id) + '"' + (s.enabled ? " checked" : "") + '><span class="switch-track"></span></label></td>' +
         '<td class="r sc-acts">' +
           '<button class="btn tiny sc-run" data-id="' + esc(s.id) + '">立即执行</button> ' +
           '<button class="btn tiny ghost sc-edit" data-id="' + esc(s.id) + '">编辑</button> ' +
@@ -1851,8 +1920,10 @@
         return;
       }
       $("logBody").innerHTML = logs.map(function (l) {
-        var lv = l.level || "info";
-        var cls = lv === "plain" ? "plain" : (lv === "debug" ? "debug" : lv);
+        // level 直接拼进 class 属性：白名单化，异常值按 info，
+        // 避免历史日志字段含引号时注入属性或标签。
+        var cls = ["plain", "debug", "error", "warn", "info", "ok"]
+          .indexOf(l.level) >= 0 ? l.level : "info";
         return '<div class="lg ' + cls + '">' +
           '<span class="lg-t">' + esc(fmtClock(l.ts)) + '</span>' +
           '<span class="lg-m">' + esc(l.message) + '</span></div>';

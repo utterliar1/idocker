@@ -25,25 +25,31 @@ services:
     # 想跳过本地构建、直接用 CI 产出的官方镜像，就注释掉上面的 build:，
     # 并把下面这行换成：
     #   image: ghcr.io/utterliar1/idocker:latest
-    image: idocker:1.6.2
+    image: idocker:1.6.6
     container_name: idocker
     restart: unless-stopped
 
     # 左边是飞牛上的对外端口，冲突就改左边。
     # 注意：飞牛的 filebrowser 默认就占 8088，建议直接改成 3001 之类。
+    # 默认绑所有接口（局域网 / 路由器上的反代才能连进来）。
+    # 若反代就跑在同一台宿主机上，可在 .env 里设 WEB_BIND=127.0.0.1，
+    # 只让本机反代访问，不再把端口直接暴露给整个局域网。
     ports:
-      - "${WEB_PORT:-8088}:8088"
+      - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8088}:8088"
 
     environment:
       # ---------- 必填：爱快路由器 ----------
       IKUAI_URL: "${IKUAI_URL:-192.168.123.1}"      # 爱快后台地址（可带 http(s):// 前缀）
       IKUAI_USER: "${IKUAI_USER:-admin}"            # 登录账号
-      IKUAI_PASS: "${IKUAI_PASS:-请改成你的密码}"     # 登录密码
+      IKUAI_PASS: "${IKUAI_PASS:?必须在 .env 设置 IKUAI_PASS（爱快登录密码）}"
 
-      # ---------- 建议填：给网页加登录 ----------
-      # 打开网页会看到登录页（标准表单，密码管理器可自动填充），登录后 7 天免重复登录
-      AUTH_USER: "${AUTH_USER:-admin}"              # 留空则关闭认证（仅限内网！）
-      AUTH_PASS: "${AUTH_PASS:-请改成访问密码}"
+      # ---------- 必填：网页登录 ----------
+      # 打开网页会看到登录页（标准表单，密码管理器可自动填充），登录后 7 天免重复登录。
+      # AUTH_PASS 没有默认值：没在 .env 设置时 compose 直接报错，不会用公开
+      # 已知占位符起服务。AUTH_USER / AUTH_PASS 必须成对设置且密码不能是
+      # 文档占位符，否则服务 fail-closed 拒绝一切登录（升级前先确认 .env）。
+      AUTH_USER: "${AUTH_USER:-admin}"
+      AUTH_PASS: "${AUTH_PASS:?必须在 .env 设置 AUTH_PASS（网页访问强密码）}"
 
       # ---------- 可选 ----------
       WEB_PORT: "8088"
