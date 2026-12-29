@@ -124,6 +124,25 @@ class Fake(object):
         # 打开它来复现「容器消失」，验证上层会用快照重建。
         self.drop_on_update = False
         self.reject_add = False
+        # 第二批故障注入：
+        # update_fault: {容器名: 模式}，模式 =
+        #   "drop_error" 删掉容器后回错误（最危险窗口：删了没建+请求失败）
+        #   "error_keep" 回错误且容器原样（请求没生效）
+        #   "error_applied" 先应用 update 再回错误（超时但实际已切）
+        self.update_fault = {}
+        # add 后容器状态（模拟卡 Created 的 IPAM 幽灵）
+        self.add_state = None
+        # inspect 故障：按容器 id 集合回错误；inspect_data 按 id 给自定义字段
+        self.fail_inspect_ids = set()
+        self.inspect_data = {}
+        # install 落地内容覆盖 {"repo:tag": id}：模拟加速源缓存滞后，
+        # 下载"完成"但内容是旧的
+        self.install_id_override = {}
+        # install 请求直接回错误（非 already 类）：{repo 名}
+        self.install_error = set()
+        # install 时顺带改容器字段 {容器名: {字段: 值}}：模拟下载等待期间
+        # 人工改了容器配置，验证 update 前重读（中-5）
+        self.install_mutate = {}
         self.update_ignored = []
         self._nid = 0
 
@@ -179,7 +198,11 @@ class Fake(object):
         if func == "docker_container":
             if action == "show":
                 if param.get("TYPE") == "inspect":
-                    return {"code": 0, "results": {"inspect": [{"memory": 0, "cpushares": 0}]}}
+                    if param.get("id") in self.fail_inspect_ids:
+                        return {"code": 1, "message": "inspect failed for test"}
+                    return {"code": 0, "results": {"inspect": [
+                        self.inspect_data.get(param.get("id"),
+                                              {"memory": 0, "cpushares": 0})]}}
                 if param.get("TYPE") == "log":
                     return {"code": 0, "results": {"log": list(self.container_logs)}}
                 if param.get("TYPE") == "source_used":
@@ -189,6 +212,13 @@ class Fake(object):
                 return {"code": 0, "results": {"data": self.containers}}
             if action == "update":
                 self.update_calls.append(param)
+                _fault = self.update_fault.get(param.get("name"))
+                if _fault == "drop_error":
+                    self.containers = [c for c in self.containers
+                                       if c.get("name") != param.get("name")]
+                    return {"code": 1, "message": "update timeout for test"}
+                if _fault == "error_keep":
+                    return {"code": 1, "message": "update rejected for test"}
                 if self.drop_on_update:
                     # 模拟爱快「删了没建回来」：容器消失，但接口仍回成功
                     self.containers = [c for c in self.containers
@@ -216,6 +246,8 @@ class Fake(object):
                         self._nid += 1
                         c["id"] = "sha256:" + ("%064x" % (0xA0B000 + self._nid))
                     self._attach_owner(c["name"], full)
+                if _fault == "error_applied":
+                    return {"code": 1, "message": "update response lost for test"}
                 return {}
             if action in ("up", "down", "restart"):
                 # 真实爱快靠 id 定位；状态要真的变，上层才能回读确认
@@ -242,10 +274,12 @@ class Fake(object):
                 self.add_calls.append(dict(param))
                 if self.reject_add:
                     return {"code": 1, "message": "add rejected for test"}
+                _st = self.add_state or (
+                    "running" if param.get("enabled") != "no" else "exited")
                 c = {"id": "sha256:" + ("%064x" % (0xC0D000 + len(self.containers))),
                      "name": param.get("name"), "image": param.get("image"),
-                     "state": "running" if param.get("enabled") != "no" else "exited",
-                     "status": "Up 1 second", "interface": param.get("interface") or "doc_docker",
+                     "state": _st,
+                     "status": "Created" if _st == "created" else "Up 1 second", "interface": param.get("interface") or "doc_docker",
                      "ipaddr": param.get("ipaddr") or "192.168.3.99", "ip6addr": "",
                      "auto_start": str(param.get("auto_start") or 0),
                      "mounts": param.get("mounts") or "", "env": param.get("env") or "",
@@ -288,6 +322,12 @@ class Fake(object):
                 tag = param.get("tag") or "latest"
                 full = (ns + "/" + name) if ns else name
                 self.install_calls.append((full, tag))
+                if full in self.install_error:
+                    return {"code": 1, "message": "install boom for test"}
+                for _cn, _chg in list(self.install_mutate.items()):
+                    for _c in self.containers:
+                        if _c.get("name") == _cn:
+                            _c.update(_chg)
                 if full in self.stall:
                     return {}                    # 只下发任务，不产生任何变化
                 # 「回成功、实际不下」：命中一次就消耗掉
@@ -306,12 +346,15 @@ class Fake(object):
                                     "message": "已存在相同内容 该镜像已存在，请勿重复下载"}
                         img["install"] = int(time.time())
                         if self.image_changed:
-                            img["id"] = self.config_for(full, tag)
+                            img["id"] = self.install_id_override.get(
+                                "%s:%s" % (full, tag), self.config_for(full, tag))
                         return {}
                 # 新 tag → 单独一条镜像（真实爱快就是这样：
                 # lucky 的 "2.27.2" 和 "2.20.2,latest" 是两条独立记录、两个不同 ID）
                 self.images.append({"name": full, "tag": tag,
-                                    "id": self.config_for(full, tag),
+                                    "id": self.install_id_override.get(
+                                        "%s:%s" % (full, tag),
+                                        self.config_for(full, tag)),
                                     "install": int(time.time()),
                                     "created": int(time.time()), "size": 1024,
                                     "namespace": ns, "containers": []})

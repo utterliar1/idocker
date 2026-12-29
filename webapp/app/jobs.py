@@ -54,34 +54,87 @@ def container_exists(ik, name):
     return any(c.get("name") == name for c in A.get_containers(ik))
 
 
-def restore_container(ik, job, payload, tries=3, gap=5):
+def _declared_tag(container):
+    """容器自己声明的 tag；image 不带 tag 时返回 None（无法据此判定）。"""
+    img = str((container or {}).get("image") or "")
+    if ":" not in img.rsplit("/", 1)[-1]:
+        return None
+    return A.split_image(img)[2]
+
+
+def _restore_state(ik, name, payload):
+    """回读容器并判定是否真的恢复。返回 (状态, 容器或None, 说明)。
+
+    状态：ok=存在且状态/tag 与快照一致；gone=不存在；bad=存在但异常
+    （卡 Created、已退出、声明 tag 不对）。「存在」本身不算恢复 ——
+    IPAM 幽灵的典型形态就是容器卡在 Created，报「服务已恢复」是假话。
+    """
+    live = {c.get("name"): c for c in A.get_containers(ik)}.get(name)
+    if not live:
+        return "gone", None, "容器不存在"
+    want_tag = A.split_image(payload.get("image") or "")[2]
+    declared = _declared_tag(live)
+    if declared is not None and declared != want_tag:
+        return "bad", live, "容器声明的是 %s，不是快照的 %s" % (declared, want_tag)
+    if str(payload.get("enabled") or "yes") == "no":
+        return "ok", live, live.get("status") or live.get("state") or "已停止"
+    if live.get("state") != "running":
+        return "bad", live, "容器状态 %s（%s），没有跑起来" % (
+            live.get("state") or "未知", live.get("status") or "无状态文案")
+    return "ok", live, live.get("status") or "running"
+
+
+def restore_container(ik, job, payload, tries=3, gap=5, poll=1):
     """容器在改镜像途中消失时，用更新前的快照把它重建回来。
 
     爱快的 ``docker_container update`` 是**先删后建**：建失败时既不回滚也不报错
     （返回空 body 就算成功）。线上真踩过 —— vaultwarden 1.37.4 → 1.37.5 那次，
     容器整只没了，搬运流程只能报一句「更新后查不到容器」。
 
-    所以每次改镜像之后都必须确认容器还在；不在就立刻按快照 ``add`` 回来。
+    所以每次改镜像之后都必须确认容器还在**且真的恢复了**：state=running
+    且声明 tag 与快照一致才算数。存在但卡 Created / 已退出 / tag 不对，
+    单独报错并提示查日志与 IPAM，绝不报「服务已恢复」。
     固定 IP 在删除后还会被占几秒（爱快 release 有延迟），所以退避重试几次，
-    而不是一次失败就放弃。返回 True 表示容器最终存在。
+    而不是一次失败就放弃。返回 True 表示容器已确认恢复。
     """
     name = payload.get("name")
-    if container_exists(ik, name):
+    state, _live, why = _restore_state(ik, name, payload)
+    if state == "ok":
+        job.log("ℹ %s 还在（未消失），状态与 tag 正常（%s），无需重建"
+                % (name, why))
         return True
+    if state == "bad":
+        job.log("❌ %s 还在，但状态异常：%s。没有重复新建（同名容器已存在），"
+                "请到爱快后台看容器日志；若卡在 Created 且配了固定 IP，"
+                "多半是 IPAM 残留占用（见 docs/ipam-endpoint-ghost.md），"
+                "可能要重启路由器或换 IP 才能清掉" % (name, why), level="error")
+        return False
     p = {k: v for k, v in payload.items() if k != "id"}   # add 不需要旧 id
     job.log("⚠ %s 在改镜像时消失了（爱快删掉后没建回来）→ 正在用更新前的快照重建"
             % name, level="warn")
+    last_why = why
     for attempt in range(1, tries + 1):
         try:
             ik.call("docker_container", "add", dict(p))
         except Exception as e:                              # noqa: BLE001
             job.log("  第 %d 次重建请求失败：%s" % (attempt, e), level="debug")
         for _ in range(8):
-            time.sleep(1)
-            if container_exists(ik, name):
-                job.log("✅ 已用快照把 %s 重建回来（%s），服务已恢复"
-                        % (name, p.get("image")), level="warn")
+            time.sleep(poll)
+            state, _live, why = _restore_state(ik, name, payload)
+            last_why = why
+            if state == "ok":
+                job.log("✅ 已用快照把 %s 重建回来（%s），状态 %s，服务已恢复"
+                        % (name, p.get("image"), why), level="warn")
                 return True
+            if state == "bad":
+                # 容器建出来了但没跑起来：继续轮询等它起来，超时再如实报
+                continue
+        if state == "bad":
+            job.log("❌ %s 已重建但状态异常：%s。容器存在却没跑起来，"
+                    "请到爱快后台看容器日志；卡 Created + 固定 IP 多半是 "
+                    "IPAM 残留占用（见 docs/ipam-endpoint-ghost.md）"
+                    % (name, last_why), level="error")
+            return False
         time.sleep(gap)
     job.log("❌ 重建 %s 也失败了，容器现在**不存在**。请在爱快后台手动新建："
             "镜像 %s ／ 挂载 %s ／ IP %s ／ 自启 %s"
@@ -89,6 +142,8 @@ def restore_container(ik, job, payload, tries=3, gap=5):
                p.get("ipaddr") or "自动", "开" if p.get("auto_start") else "关"),
             level="error")
     return False
+
+
 # 每条历史保留多少行日志。日志是「事后唯一能还原现场的东西」——
 # 只存成功/失败，过几天回头看完全不知道当时发生了什么。
 LOG_KEEP = 500
@@ -357,6 +412,51 @@ class JobManager(object):
                 except Exception as e:        # noqa: BLE001
                     job.log("调度结果回写失败：%s" % e, level="warn")
 
+    def _update_container(self, job, ik, payload, snapshot, want_tag):
+        """下发 docker_container.update，异常时回读判定，绝不盲目冒泡。
+
+        爱快 update 是先删后建：请求超时/断连/会话过期时，结果完全不确定 ——
+        可能没执行、可能已切好、也可能删了旧容器没建回来。旧代码三处 update
+        都无 try，异常直接冒泡中断整批，容器消失也无人重建。
+        这里异常后回读容器定性：
+          · 已声明目标 tag → 实际已切过去，按成功继续；
+          · 容器消失 → 立刻用快照重建，记单容器失败；
+          · 还在但没切 → 记单容器失败，整批继续；
+          · 回读本身失败 → 结果未知，记失败并明说，不假装恢复。
+        返回 (ok, 说明)。
+        """
+        name = payload.get("name")
+        try:
+            ik.call("docker_container", "update", payload)
+            return True, ""
+        except Exception as e:                              # noqa: BLE001
+            job.log("⚠ %s 的 update 请求异常（%s）—— 结果不确定，回读容器确认"
+                    % (name, e), level="warn")
+        try:
+            live = {c.get("name"): c for c in A.get_containers(ik)}.get(name)
+        except Exception as e:                              # noqa: BLE001
+            return False, ("update 请求异常且回读容器也失败（%s），"
+                           "无法确认 %s 的实际状态，请到爱快后台核对" % (e, name))
+        if live:
+            declared = _declared_tag(live)
+            if declared == want_tag:
+                job.log("ℹ 回读确认 %s 已切到 %s（update 实际已生效），按成功继续"
+                        % (name, want_tag))
+                return True, ""
+            if declared is None:
+                owner = A.image_owner(ik, name) or {}
+                if (str(owner.get("repo") or "") == A.repo_of(live.get("image") or "")
+                        and A.tag_matches(owner.get("tag"), want_tag)):
+                    job.log("ℹ 回读确认 %s 已切到 %s（占用关系），按成功继续"
+                            % (name, want_tag))
+                    return True, ""
+            return False, ("update 请求异常，容器还在但仍声明 %s，没切到 %s"
+                           % (declared or live.get("image") or "未知", want_tag))
+        restored = restore_container(ik, job, snapshot)
+        return False, ("update 请求异常且容器消失，%s"
+                       % ("已按原配置重建，服务不受影响" if restored
+                          else "快照重建也失败，容器不存在"))
+
     # -- 更新流程 --------------------------------------------------
     def _run_update(self, job, ctx):
         cfg = self.cfg
@@ -380,17 +480,29 @@ class JobManager(object):
             job.step("inspect", "failed", "没读到容器")
             raise A.IKuaiError("没读到任何容器，请确认爱快 Docker 服务在运行")
         by_name = {c["name"]: c for c in cs}
+        # 单容器隔离从计划阶段就开始：目标被改名/删除、inspect 读不到，
+        # 只记这个容器失败，其余照常处理（定时任务最怕一个坏目标整晚白跑）。
+        failures = []
         missing = [n for n in targets if n not in by_name]
-        if missing:
-            job.step("inspect", "failed", "找不到容器")
-            raise A.IKuaiError("找不到容器：%s" % "、".join(missing))
+        for n in missing:
+            job.log("❌ 找不到容器 %s（可能已改名或删除），跳过它、其余继续" % n,
+                    level="error")
+            failures.append(n)
         job.log("共 %d 个容器，本次处理 %d 个：%s"
                 % (len(cs), len(targets), "、".join(targets)))
 
         plans = []
         for name in targets:
+            if name not in by_name:
+                continue
             c = by_name[name]
-            insp = A.get_inspect(ik, c["id"])
+            try:
+                insp = A.get_inspect(ik, c["id"])
+            except Exception as e:                          # noqa: BLE001
+                job.log("❌ %s 读取 inspect 失败（%s），无法确认现有配置，"
+                        "跳过该容器、保持原状" % (name, e), level="error")
+                failures.append(name)
+                continue
             ns, iname, cur_tag = A.split_image(c["image"])
             new_tag = job.tag or cur_tag
             job.log("  %s  当前 %s:%s  → 目标 %s:%s"
@@ -398,6 +510,10 @@ class JobManager(object):
             job.log("    挂载 %s | IP %s | 自启 %s"
                     % (c.get("mounts") or "无", c.get("ipaddr") or "无", c.get("auto_start")))
             plans.append((c, insp, ns, iname, cur_tag, new_tag))
+        if not plans:
+            job.step("inspect", "failed", "没有可处理的容器")
+            return False, ("处理 %d 个容器，其中 %d 个未成功：%s"
+                           % (len(targets), len(failures), "、".join(failures)))
         job.step("inspect", "done", "已回读 %d 个容器的配置" % len(plans))
 
         # 上游检测统一用「爱快自己配置的加速源」——检测的源必须和拉取的源一致，
@@ -422,14 +538,23 @@ class JobManager(object):
             """
             return str((A.exact_image(ik, repo, tag) or {}).get("id") or "")
 
+        _upstream_cache = {}
+
         def upstream_of(tag):
-            """查上游，返回 (manifest digest, amd64 config digest, 命中的源)。"""
-            try:
-                return A.remote_platform_digest(registries(), repo, tag, ctx,
-                                                cfg["timeout"])
-            except Exception as e:                          # noqa: BLE001
-                job.log("上游内容查询失败（%s）" % e, level="warn")
-                return "", "", ""
+            """查上游，返回 (manifest digest, amd64 config digest, 命中的源)。
+
+            同一任务内按 repo:tag 缓存：预检、already 核对、落地核对会
+            多次问同一个 tag，没必要重复打 registry（坏源超时一次就是几十秒）。
+            """
+            key = (repo, tag)
+            if key not in _upstream_cache:
+                try:
+                    _upstream_cache[key] = A.remote_platform_digest(
+                        registries(), repo, tag, ctx, cfg["timeout"])
+                except Exception as e:                      # noqa: BLE001
+                    job.log("上游内容查询失败（%s）" % e, level="warn")
+                    _upstream_cache[key] = ("", "", "")
+            return _upstream_cache[key]
 
         def stale_of(tag):
             """本地内容 vs 上游内容，返回 True=落后 / False=一致 / None=判不了。"""
@@ -444,450 +569,509 @@ class JobManager(object):
             return A.same_content(_ls, _cfg) is False, _man, _cfg, _src
 
         # 一个容器失败不再中断整批：定时任务里最怕「一个卡住整晚白跑」，
-        # 所以单个容器出错只记账，继续处理后面的。
-        failures = []
+        # 所以单个容器出错只记账，继续处理后面的（failures 已含计划阶段的）。
         total = len(plans)
         for idx, (c, insp, ns, iname, cur_tag, new_tag) in enumerate(plans, 1):
-            head = "[%d/%d] %s" % (idx, total, c["name"])
-            job.emit("progress", current=idx, total=total, container=c["name"])
-            job.log("", level="plain")
-            job.log("═══ %s  %s:%s → %s ═══" % (head, A.repo_of(c["image"]), cur_tag, new_tag))
-            repo = A.repo_of(c["image"])
-            digest_key = "%s:%s" % (repo, new_tag)
-            upstream, upstream_src = "", ""
-            pull_t = int(cfg.get("pull_timeout") or 900)
-            # 容器在不在用目标 tag —— 只看容器**自己声明的 tag**（理由见下方长注释）。
-            # 提前到这里，是因为上面「定时先看上游变没变」也要用它。
-            using_it = (cur_tag == new_tag)
+            # 单容器隔离兜底：上面各分支已尽量把失败收敛成 failures 记账，
+            # 但任何未预期异常（爱快返回怪数据、字段类型变化等）也不能中断整批。
+            try:
+                head = "[%d/%d] %s" % (idx, total, c["name"])
+                job.emit("progress", current=idx, total=total, container=c["name"])
+                job.log("", level="plain")
+                job.log("═══ %s  %s:%s → %s ═══" % (head, A.repo_of(c["image"]), cur_tag, new_tag))
+                repo = A.repo_of(c["image"])
+                digest_key = "%s:%s" % (repo, new_tag)
+                upstream, upstream_src = "", ""
+                pull_t = int(cfg.get("pull_timeout") or 900)
+                # 容器在不在用目标 tag —— 只看容器**自己声明的 tag**（理由见下方长注释）。
+                # 提前到这里，是因为上面「定时先看上游变没变」也要用它。
+                using_it = (cur_tag == new_tag)
 
-            # ---- 拉之前先确认上游到底有没有这个 tag ----
-            # 爱快对「本地没有、上游也没有」的 tag 不会报错，它会照常下发一个下载
-            # 任务、一个字节都不下，然后让「等待下载」白等满整个超时（默认 600s），
-            # 最后吐一句「超时」—— 原因还是错的。tag 拼错、上游删了某个版本都属于
-            # 「等再久也不会有结果」，所以这里先问清楚再决定要不要拉。
-            tag_state, tag_detail = A.remote_tag_exists(
-                registries(), repo, new_tag, ctx, cfg["timeout"])
-            if tag_state == "no":
-                job.step("pull", "failed", "上游没有这个 tag")
-                job.log("❌ %s：上游（%s）没有 %s:%s 这个 tag。"
-                        "拼错了、或者上游把这个版本删了，都属于「等再久也不会有结果」，"
-                        "所以没有发起下载（省掉一整轮下载超时）。"
-                        "请用行内「指定版本」从列表里选一个真实存在的版本。"
-                        % (c["name"], tag_detail, repo, new_tag), level="error")
-                failures.append(c["name"])
-                continue
-            if tag_state == "unknown":
-                job.log("⚠ 无法确认上游是否有 %s:%s（%s）—— 继续按正常流程拉取，"
-                        "下载仍受 %ds 超时限制"
-                        % (repo, new_tag, tag_detail, pull_t), level="warn")
-            else:
-                job.log("上游确认存在 %s:%s（命中 %s）" % (repo, new_tag, tag_detail))
-
-            # 定时任务（auto）先看本地镜像和上游**内容**是不是同一份。只有真的不同
-            # 才值得走一遍拉取 + 重启；否则每次定时跑都重启容器会平白中断服务。
-            #
-            # 判据从「上游 digest vs 自己上次记的 digest」改成「本地镜像 ID vs 上游
-            # amd64 的 config.digest」—— 前者是拿自己记的数字跟自己比：上游一变就
-            # 把新 digest 记成基准，报告被自我消化，于是永远报「已是最新」（线上
-            # 踩过：mihomo 报过一次之后永久安静）。后者才回答得了「本地这份落后没有」。
-            if job.auto:
-                job.step("pull", "running", "比对上游内容")
-                _stale, upstream, _up_cfg, upstream_src = stale_of(new_tag)
-                if _stale is None and upstream:
-                    # 源没给清单正文 → 退回「上游清单 digest 有没有变」
-                    _known = self._seen_digest(digest_key)
-                    if _known is None:
-                        job.log("没有 %s 的历史记录，按实际拉取结果决定是否重启"
-                                % digest_key)
-                    elif _known == upstream:
-                        _stale = False
-                if _stale is False and using_it:
-                    job.step("pull", "skipped", "内容未变化")
-                    job.step("download", "skipped", "无需下载")
-                    job.step("update", "skipped", "内容无变化，跳过重启")
-                    job.step("verify", "skipped", "容器保持原状")
-                    cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
-                    job.log("✅ %s 本地镜像与上游是同一份内容（%s），跳过更新，容器不重启"
-                            "（当前：%s）" % (c["name"], upstream_src or "上游",
-                                             cur.get("status") or "运行中"))
+                # ---- 拉之前先确认上游到底有没有这个 tag ----
+                # 爱快对「本地没有、上游也没有」的 tag 不会报错，它会照常下发一个下载
+                # 任务、一个字节都不下，然后让「等待下载」白等满整个超时（默认 600s），
+                # 最后吐一句「超时」—— 原因还是错的。tag 拼错、上游删了某个版本都属于
+                # 「等再久也不会有结果」，所以这里先问清楚再决定要不要拉。
+                tag_state, tag_detail = A.remote_tag_exists(
+                    registries(), repo, new_tag, ctx, cfg["timeout"])
+                if tag_state == "no":
+                    job.step("pull", "failed", "上游没有这个 tag")
+                    job.log("❌ %s：上游（%s）没有 %s:%s 这个 tag。"
+                            "拼错了、或者上游把这个版本删了，都属于「等再久也不会有结果」，"
+                            "所以没有发起下载（省掉一整轮下载超时）。"
+                            "请用行内「指定版本」从列表里选一个真实存在的版本。"
+                            % (c["name"], tag_detail, repo, new_tag), level="error")
+                    failures.append(c["name"])
                     continue
-                if _stale is False and not using_it:
-                    job.log("内容没有变化，但容器还挂在 %s 上 → 仍然要重启才能切到 %s"
-                            % (cur_tag, new_tag), level="warn")
+                if tag_state == "unknown":
+                    job.log("⚠ 无法确认上游是否有 %s:%s（%s）—— 继续按正常流程拉取，"
+                            "下载仍受 %ds 超时限制"
+                            % (repo, new_tag, tag_detail, pull_t), level="warn")
+                else:
+                    job.log("上游确认存在 %s:%s（命中 %s）" % (repo, new_tag, tag_detail))
 
-            # ---- 预检：本地已有同名同 tag 的记录，而内容确实落后于上游 ----
-            # 爱快判断「要不要下载」只看**同名同 tag 的本地记录在不在**，不比对内容。
-            # 而它表达「我不下」的方式有两种，第二种极其坑人：
-            #   ① 回 `已存在相同内容 该镜像已存在，请勿重复下载` → 走下面 already 分支；
-            #   ② **回成功**、也下发一条任务，实际一个字节都不下 → 落到下面
-            #      wait_for_image 白白等满整个下载超时（默认 900 秒），最后只吐一句
-            #      「镜像已存在但拉取时间未更新（可能本来就是最新）」。
-            #      可检测刚刚明明说「有新版本」—— 这句话纯属误导。
-            #      2026-10-22 11:37 ddnsto 线上就是这么「失败」的。
-            #
-            # 所以在 install 之前就核一次内容：确实落后就别指望爱快，直接分情况处理，
-            # 不空等一整个下载超时。
-            if not dry:
-                _pre = A.exact_image(ik, repo, new_tag)
-                if _pre:
-                    _pstale, upstream, _pcfg, upstream_src = stale_of(new_tag)
-                    if _pstale is True:
-                        if new_tag == "latest":
-                            job.log("⚠ 本地 %s:%s 的内容落后于上游，而爱快对同名 tag 一律"
-                                    "不肯重新下载（有时连错都不报，只是空跑）"
-                                    "→ 直接走搬运，不空等下载超时"
-                                    % (iname, new_tag), level="warn")
-                            job.step("pull", "done", "改走搬运（本地记录内容落后）")
+                # 定时任务（auto）先看本地镜像和上游**内容**是不是同一份。只有真的不同
+                # 才值得走一遍拉取 + 重启；否则每次定时跑都重启容器会平白中断服务。
+                #
+                # 判据从「上游 digest vs 自己上次记的 digest」改成「本地镜像 ID vs 上游
+                # amd64 的 config.digest」—— 前者是拿自己记的数字跟自己比：上游一变就
+                # 把新 digest 记成基准，报告被自我消化，于是永远报「已是最新」（线上
+                # 踩过：mihomo 报过一次之后永久安静）。后者才回答得了「本地这份落后没有」。
+                if job.auto:
+                    job.step("pull", "running", "比对上游内容")
+                    _stale, upstream, _up_cfg, upstream_src = stale_of(new_tag)
+                    if _stale is None and upstream:
+                        # 源没给清单正文 → 退回「上游清单 digest 有没有变」
+                        _known = self._seen_digest(digest_key)
+                        if _known is None:
+                            job.log("没有 %s 的历史记录，按实际拉取结果决定是否重启"
+                                    % digest_key)
+                        elif _known == upstream:
+                            _stale = False
+                    if _stale is False and using_it:
+                        job.step("pull", "skipped", "内容未变化")
+                        job.step("download", "skipped", "无需下载")
+                        job.step("update", "skipped", "内容无变化，跳过重启")
+                        job.step("verify", "skipped", "容器保持原状")
+                        cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
+                        job.log("✅ %s 本地镜像与上游是同一份内容（%s），跳过更新，容器不重启"
+                                "（当前：%s）" % (c["name"], upstream_src or "上游",
+                                                 cur.get("status") or "运行中"))
+                        continue
+                    if _stale is False and not using_it:
+                        job.log("内容没有变化，但容器还挂在 %s 上 → 仍然要重启才能切到 %s"
+                                % (cur_tag, new_tag), level="warn")
+
+                # ---- 预检：本地已有同名同 tag 的记录，而内容确实落后于上游 ----
+                # 爱快判断「要不要下载」只看**同名同 tag 的本地记录在不在**，不比对内容。
+                # 而它表达「我不下」的方式有两种，第二种极其坑人：
+                #   ① 回 `已存在相同内容 该镜像已存在，请勿重复下载` → 走下面 already 分支；
+                #   ② **回成功**、也下发一条任务，实际一个字节都不下 → 落到下面
+                #      wait_for_image 白白等满整个下载超时（默认 900 秒），最后只吐一句
+                #      「镜像已存在但拉取时间未更新（可能本来就是最新）」。
+                #      可检测刚刚明明说「有新版本」—— 这句话纯属误导。
+                #      2026-10-22 11:37 ddnsto 线上就是这么「失败」的。
+                #
+                # 所以在 install 之前就核一次内容：确实落后就别指望爱快，直接分情况处理，
+                # 不空等一整个下载超时。
+                if not dry:
+                    _pre = A.exact_image(ik, repo, new_tag)
+                    if _pre:
+                        _pstale, upstream, _pcfg, upstream_src = stale_of(new_tag)
+                        if _pstale is True:
+                            if new_tag == "latest":
+                                job.log("⚠ 本地 %s:%s 的内容落后于上游，而爱快对同名 tag 一律"
+                                        "不肯重新下载（有时连错都不报，只是空跑）"
+                                        "→ 直接走搬运，不空等下载超时"
+                                        % (iname, new_tag), level="warn")
+                                job.step("pull", "done", "改走搬运（本地记录内容落后）")
+                                _ok, _msg = self._hoist_latest(job, ik, ctx, c, insp, repo, ns,
+                                                               iname, new_tag, _pcfg,
+                                                               upstream_src, pull_t)
+                                if _ok:
+                                    self._remember_if_known(digest_key, upstream, upstream_src)
+                                else:
+                                    failures.append(c["name"])
+                                continue
+                            # 版本号 tag 同样无法「原地刷新」：同名同 tag 的记录在，爱快就不下。
+                            # 先试着删掉这条旧记录再重拉 —— del_local_image 带安全阀，
+                            # 记录上还挂着容器会直接拒删，不会出现「删记录顺带删容器」。
+                            _okd, _detail = A.del_local_image(ik, repo, new_tag)
+                            if not _okd:
+                                job.step("download", "failed", "爱快拒绝重下同名同 tag 镜像")
+                                job.step("update", "skipped", "未改动容器")
+                                job.step("verify", "skipped", "容器保持原状")
+                                job.log("❌ 本地 %s:%s 的内容是旧的，而爱快认为同名 tag 的记录"
+                                        "已存在、不会重新下载；想删掉这条记录也不行（%s）。\n"
+                                        "   请到爱快后台「Docker → 本地镜像」手动删掉它后重试；"
+                                        "或改用「指定版本」换一个 tag。"
+                                        % (iname, new_tag, _detail), level="error")
+                                failures.append(c["name"])
+                                continue
+                            job.log("本地 %s:%s 的内容与上游不同、同 tag 又无法原地刷新 → "
+                                    "已删掉这条旧记录，改为重新下载（%s）"
+                                    % (iname, new_tag, _detail), level="warn")
+
+                # 3. 拉镜像
+                job.step("pull", "running", "拉取 %s:%s" % (iname, new_tag))
+                payload, unmapped = A.container_payload(c, insp, tag=new_tag)
+                # 兜底快照：万一爱快把容器删了没建回来，用它按原样重建
+                p_orig, _ = A.container_payload(c, insp)
+                # 不把 env/cmd 写入普通日志；它们可能包含 API 密钥、密码和内部路径。
+                job.log("容器参数摘要：镜像=%s，挂载=%s，环境变量=%s，启动命令=%s" % (
+                    payload.get("image") or "未设置",
+                    "已保留" if payload.get("mounts") else "无",
+                    "已保留" if payload.get("env") else "无",
+                    "已保留" if payload.get("cmd") else "无"))
+                if unmapped:
+                    job.log("容器声明了 %d 个端口但未做宿主映射（doc_docker 路由直连，属正常）"
+                            % unmapped, level="warn")
+                # 干跑必须在 install **下发之前**就分支：install 本身就是写操作，
+                # 演练若先发它再模拟后续步骤，镜像会被真实拉取，日志却声称
+                # 「未做任何修改」。实例级 dry_run 是第二道闸（见 ikuai_api），
+                # 这里提前分支保证演练流程连写请求都不构造。
+                if dry:
+                    job.step("pull", "done", "演练：未下发下载")
+                    job.step("download", "done", "演练：跳过等待")
+                    job.step("update", "done", "演练：未实际执行")
+                    try:
+                        cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
+                        job.step("verify", "done", "演练，保持原状：" + (cur.get("status") or "未知"))
+                    except A.IKuaiError:
+                        job.step("verify", "done", "演练：未验证")
+                    job.log("🔎 演练完成，未对路由器做任何修改（未下发镜像下载）。"
+                            "关掉顶栏的「演练」后重跑就会真实执行。",
+                            level="warn")
+                    continue
+
+                since = int(time.time())
+                already = False
+                # 拉取前先记下本地镜像的内容指纹（镜像 ID）
+                sig_before = A.image_signature(ik, repo, new_tag)
+                try:
+                    ik.call("docker_image", "install",
+                            {"name": iname, "tag": new_tag,
+                             "image_logo": c.get("image_logo", ""), "namespace": ns})
+                except A.IKuaiError as e:
+                    # 爱快在镜像已是最新时会返回「已存在相同内容」类错误，这不是失败
+                    if A.is_already_exists(e):
+                        already = True
+                        job.log("爱快表示 %s:%s 已在本地、拒绝重新下载（它只按记录在不在判断，"
+                                "不比对内容）" % (iname, new_tag), level="warn")
+                    else:
+                        job.step("pull", "failed", "拉取请求失败")
+                        job.step("download", "skipped", "未改动容器")
+                        job.step("update", "skipped", "未改动容器")
+                        job.step("verify", "skipped", "容器保持原状")
+                        job.log("❌ %s 拉取 %s:%s 请求失败：%s。跳过该容器、其余继续"
+                                % (c["name"], iname, new_tag, e), level="error")
+                        failures.append(c["name"])
+                        continue
+                job.step("pull", "done",
+                         "镜像已是最新" if already else "下载任务已下发")
+
+                # 「本地已有该镜像」不等于「容器正在用它」。
+                # 指定 tag 更新时，镜像可能早就下好了、容器却还挂在旧 tag 上
+                # （实测 lucky：2.27.2 早已就绪，容器仍在跑 2.20.2）——
+                # 这种情况必须继续往下走重启，否则就是「镜像下好了却没更新容器」。
+                #
+                # ⚠️ 判断「容器在不在用目标镜像」只看容器**自己声明的 tag**。
+                # 曾经用 `tag_matches(image_owner(..)["tag"], new_tag)`，但那是镜像条目的
+                # **标签集合**，一条记录可以同时挂多个标签（实测 vaultwarden 的条目就是
+                # `"1.37.3,latest"`）。容器明明跑 1.37.3，用集合去匹配 latest 得到 True，
+                # 于是被判成「已在用 latest」→ 静默跳过更新，用户点了「切到 latest」
+                # 什么也没发生，任务结果还报成功。这是 v1.4.2 的真实事故。
+                # `cur_tag` 来自容器声明的镜像名，没写 tag 时 `split_image` 返回 latest，
+                # 与爱快前端的口径一致。（`using_it` 已在上面算好。）
+
+                # 镜像与上游一致**且容器已在用它** → 才谈得上是「已是最新」，不必重启。
+                #
+                # ⚠️ 但「爱快回『已存在相同内容』」**不能**当成「内容一致」：它只检查
+                # 同名同 tag 的本地记录在不在，压根不比对内容。旧代码就这么把「拒绝
+                # 重新拉取」误判成「已是最新」，于是 latest 容器一旦落后就永远刷不新，
+                # 任务还报成功（mihomo / vaultwarden 线上事故）。这里必须再核一次内容。
+                if already and using_it:
+                    _stale, upstream, _up_cfg, upstream_src = stale_of(new_tag)
+                    if _stale is False:
+                        job.step("download", "skipped", "无需下载")
+                        job.step("update", "skipped", "内容一致，跳过重启")
+                        job.step("verify", "skipped", "容器保持原状")
+                        self._remember_if_known(digest_key, upstream, upstream_src)
+                        cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
+                        job.log("✅ %s 已是最新（本地镜像 == 上游内容指纹），未做任何改动"
+                                "（当前：%s）" % (c["name"], cur.get("status") or "运行中"))
+                        continue
+                    if _stale is None:
+                        # 拿不到上游内容指纹，就只剩爱快那句话可依。别把它说成
+                        # 「已是最新」—— 说清楚依据是什么，用户才知道能不能信。
+                        job.step("download", "skipped", "无需下载")
+                        job.step("update", "skipped", "无法核对内容，按爱快判断跳过")
+                        job.step("verify", "skipped", "容器保持原状")
+                        job.log("⚠ %s 爱快表示 %s:%s 已在本地、拒绝重新拉取，但没取到上游内容"
+                                "指纹，无法确认内容是否真的最新。想强制刷新可用「指定版本」"
+                                "填一个新的 tag。" % (c["name"], iname, new_tag), level="warn")
+                        continue
+                    # _stale is True：本地那份确实是旧的，而爱快拒绝重拉 → 只能「搬运」。
+                    if new_tag == "latest":
+                        _ok, _msg = self._hoist_latest(job, ik, ctx, c, insp, repo, ns, iname,
+                                                       new_tag, _up_cfg, upstream_src, pull_t)
+                        if _ok:
+                            self._remember_if_known(digest_key, upstream, upstream_src)
+                        else:
+                            failures.append(c["name"])
+                        continue
+                    job.step("download", "failed", "爱快拒绝重新拉取")
+                    job.step("update", "failed", "内容落后且无法重新拉取")
+                    job.step("verify", "skipped", "容器保持原状")
+                    job.log("❌ %s 本地 %s:%s 的内容是旧的，但爱快认为同 tag 的记录已存在、"
+                            "拒绝重新拉取 —— 同名同 tag 的镜像内容无法原地刷新。\n"
+                            "   请到爱快后台「Docker → 本地镜像」删掉 %s 这条记录后重试；"
+                            "或改用「指定版本」换一个 tag。"
+                            % (c["name"], iname, new_tag, iname), level="error")
+                    failures.append(c["name"])
+                    continue
+
+                # 「切换 tag」但切换原地打转：容器的镜像记录上**同时挂着当前 tag 和目标 tag**
+                # （实测 vaultwarden 的条目就是 `"1.37.3,latest"` —— 容器声明跑 1.37.3，
+                # 这条记录另外还挂着 latest）。这时把容器改成 repo:latest，落到的是
+                # **同一条记录、同一份内容**；爱快又只按「同名同 tag 的记录是否已存在」
+                # 拒拉、**不比对内容**，于是新内容永远进不来。
+                #
+                # 这里要分两种情况，不能一刀切报失败（v1.4.2 的教训是「什么都报失败」，
+                # 反过来「什么都报成功」同样是假话）：
+                #   · 记录里的内容**已经等于上游** → 只是换个标签，重启切过去就是对的；
+                #   · 内容确实是旧的 → 走「搬运」（拉同内容的版本号 tag 再拐回来）。
+                #
+                # 注意与「镜像早已下好、只是容器没挂上去」区分开：那种情况目标 tag 是
+                # **另一条独立记录**（owner 的 tag 串里没有 new_tag），重启是真能切过去的，
+                # 必须继续走原路径，不能误报失败。
+                if already and not using_it:
+                    own_tag = (A.image_owner(ik, c["name"]) or {}).get("tag") or ""
+                    if A.tag_matches(own_tag, cur_tag) and A.tag_matches(own_tag, new_tag):
+                        _stale2, upstream, _up_cfg2, upstream_src = stale_of(new_tag)
+                        if _stale2 is False:
+                            job.log("ℹ %s 这条镜像记录（%s）本来就含 %s，而且内容已是最新 ——"
+                                    " 只需把容器切过去，不必重新下载"
+                                    % (iname, own_tag, new_tag))
+                        elif _stale2 is True and new_tag == "latest":
                             _ok, _msg = self._hoist_latest(job, ik, ctx, c, insp, repo, ns,
-                                                           iname, new_tag, _pcfg,
+                                                           iname, new_tag, _up_cfg2,
                                                            upstream_src, pull_t)
                             if _ok:
                                 self._remember_if_known(digest_key, upstream, upstream_src)
                             else:
                                 failures.append(c["name"])
                             continue
-                        # 版本号 tag 同样无法「原地刷新」：同名同 tag 的记录在，爱快就不下。
-                        # 先试着删掉这条旧记录再重拉 —— del_local_image 带安全阀，
-                        # 记录上还挂着容器会直接拒删，不会出现「删记录顺带删容器」。
-                        _okd, _detail = A.del_local_image(ik, repo, new_tag)
-                        if not _okd:
-                            job.step("download", "failed", "爱快拒绝重下同名同 tag 镜像")
-                            job.step("update", "skipped", "未改动容器")
+                        else:
+                            job.step("download", "skipped", "爱快拒绝重新拉取")
+                            job.step("update", "failed", "未能切到 %s" % new_tag)
                             job.step("verify", "skipped", "容器保持原状")
-                            self._remember_if_known(digest_key, upstream, upstream_src)
-                            job.log("❌ 本地 %s:%s 的内容是旧的，而爱快认为同名 tag 的记录"
-                                    "已存在、不会重新下载；想删掉这条记录也不行（%s）。\n"
-                                    "   请到爱快后台「Docker → 本地镜像」手动删掉它后重试；"
-                                    "或改用「指定版本」换一个 tag。"
-                                    % (iname, new_tag, _detail), level="error")
+                            job.log(
+                                "❌ %s 没能切到 %s：它在爱快上的镜像记录（%s）已经同时挂着 "
+                                "%s 和 %s 两个标签，且是**同一份内容** —— 改成 %s:%s 只是换个"
+                                "标签，容器不会真的变新。而爱快认为「%s」本地已存在、拒绝重新"
+                                "拉取（已存在相同内容），新内容也就永远进不来。\n"
+                                "   请到爱快后台「Docker → 本地镜像」里删掉 %s 这条记录后重试；"
+                                "或者改成更新到具体版本号 tag。"
+                                % (c["name"], new_tag, own_tag, cur_tag, new_tag, iname,
+                                   new_tag, iname, iname),
+                                level="error")
                             failures.append(c["name"])
                             continue
-                        job.log("本地 %s:%s 的内容与上游不同、同 tag 又无法原地刷新 → "
-                                "已删掉这条旧记录，改为重新下载（%s）"
-                                % (iname, new_tag, _detail), level="warn")
 
-            # 3. 拉镜像
-            job.step("pull", "running", "拉取 %s:%s" % (iname, new_tag))
-            payload, unmapped = A.container_payload(c, insp, tag=new_tag)
-            # 兜底快照：万一爱快把容器删了没建回来，用它按原样重建
-            p_orig, _ = A.container_payload(c, insp)
-            # 不把 env/cmd 写入普通日志；它们可能包含 API 密钥、密码和内部路径。
-            job.log("容器参数摘要：镜像=%s，挂载=%s，环境变量=%s，启动命令=%s" % (
-                payload.get("image") or "未设置",
-                "已保留" if payload.get("mounts") else "无",
-                "已保留" if payload.get("env") else "无",
-                "已保留" if payload.get("cmd") else "无"))
-            if unmapped:
-                job.log("容器声明了 %d 个端口但未做宿主映射（doc_docker 路由直连，属正常）"
-                        % unmapped, level="warn")
-            # 干跑必须在 install **下发之前**就分支：install 本身就是写操作，
-            # 演练若先发它再模拟后续步骤，镜像会被真实拉取，日志却声称
-            # 「未做任何修改」。实例级 dry_run 是第二道闸（见 ikuai_api），
-            # 这里提前分支保证演练流程连写请求都不构造。
-            if dry:
-                job.step("pull", "done", "演练：未下发下载")
-                job.step("download", "done", "演练：跳过等待")
-                job.step("update", "done", "演练：未实际执行")
-                try:
-                    cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
-                    job.step("verify", "done", "演练，保持原状：" + (cur.get("status") or "未知"))
-                except A.IKuaiError:
-                    job.step("verify", "done", "演练：未验证")
-                job.log("🔎 演练完成，未对路由器做任何修改（未下发镜像下载）。"
-                        "关掉顶栏的「演练」后重跑就会真实执行。",
-                        level="warn")
-                continue
+                if already:
+                    job.log("镜像 %s:%s 已在本地，但容器当前挂在 %s 上 → 跳过下载，直接重启切过去"
+                            % (iname, new_tag, cur_tag),
+                            level="warn")
 
-            since = int(time.time())
-            already = False
-            # 拉取前先记下本地镜像的内容指纹（镜像 ID）
-            sig_before = A.image_signature(ik, repo, new_tag)
-            try:
-                ik.call("docker_image", "install",
-                        {"name": iname, "tag": new_tag,
-                         "image_logo": c.get("image_logo", ""), "namespace": ns})
-            except A.IKuaiError as e:
-                # 爱快在镜像已是最新时会返回「已存在相同内容」类错误，这不是失败
-                if A.is_already_exists(e):
-                    already = True
-                    job.log("爱快表示 %s:%s 已在本地、拒绝重新下载（它只按记录在不在判断，"
-                            "不比对内容）" % (iname, new_tag), level="warn")
+                # 4. 等下载（镜像本来就在本地时无需等待）
+                if already:
+                    job.step("download", "done", "镜像已在本地，跳过等待")
                 else:
-                    raise
-            job.step("pull", "done",
-                     "镜像已是最新" if already else "下载任务已下发")
-
-            # 「本地已有该镜像」不等于「容器正在用它」。
-            # 指定 tag 更新时，镜像可能早就下好了、容器却还挂在旧 tag 上
-            # （实测 lucky：2.27.2 早已就绪，容器仍在跑 2.20.2）——
-            # 这种情况必须继续往下走重启，否则就是「镜像下好了却没更新容器」。
-            #
-            # ⚠️ 判断「容器在不在用目标镜像」只看容器**自己声明的 tag**。
-            # 曾经用 `tag_matches(image_owner(..)["tag"], new_tag)`，但那是镜像条目的
-            # **标签集合**，一条记录可以同时挂多个标签（实测 vaultwarden 的条目就是
-            # `"1.37.3,latest"`）。容器明明跑 1.37.3，用集合去匹配 latest 得到 True，
-            # 于是被判成「已在用 latest」→ 静默跳过更新，用户点了「切到 latest」
-            # 什么也没发生，任务结果还报成功。这是 v1.4.2 的真实事故。
-            # `cur_tag` 来自容器声明的镜像名，没写 tag 时 `split_image` 返回 latest，
-            # 与爱快前端的口径一致。（`using_it` 已在上面算好。）
-
-            # 镜像与上游一致**且容器已在用它** → 才谈得上是「已是最新」，不必重启。
-            #
-            # ⚠️ 但「爱快回『已存在相同内容』」**不能**当成「内容一致」：它只检查
-            # 同名同 tag 的本地记录在不在，压根不比对内容。旧代码就这么把「拒绝
-            # 重新拉取」误判成「已是最新」，于是 latest 容器一旦落后就永远刷不新，
-            # 任务还报成功（mihomo / vaultwarden 线上事故）。这里必须再核一次内容。
-            if already and using_it:
-                _stale, upstream, _up_cfg, upstream_src = stale_of(new_tag)
-                if _stale is False:
-                    job.step("download", "skipped", "无需下载")
-                    job.step("update", "skipped", "内容一致，跳过重启")
-                    job.step("verify", "skipped", "容器保持原状")
-                    self._remember_if_known(digest_key, upstream, upstream_src)
-                    cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
-                    job.log("✅ %s 已是最新（本地镜像 == 上游内容指纹），未做任何改动"
-                            "（当前：%s）" % (c["name"], cur.get("status") or "运行中"))
-                    continue
-                if _stale is None:
-                    # 拿不到上游内容指纹，就只剩爱快那句话可依。别把它说成
-                    # 「已是最新」—— 说清楚依据是什么，用户才知道能不能信。
-                    job.step("download", "skipped", "无需下载")
-                    job.step("update", "skipped", "无法核对内容，按爱快判断跳过")
-                    job.step("verify", "skipped", "容器保持原状")
-                    self._remember_if_known(digest_key, upstream, upstream_src)
-                    job.log("⚠ %s 爱快表示 %s:%s 已在本地、拒绝重新拉取，但没取到上游内容"
-                            "指纹，无法确认内容是否真的最新。想强制刷新可用「指定版本」"
-                            "填一个新的 tag。" % (c["name"], iname, new_tag), level="warn")
-                    continue
-                # _stale is True：本地那份确实是旧的，而爱快拒绝重拉 → 只能「搬运」。
-                if new_tag == "latest":
-                    _ok, _msg = self._hoist_latest(job, ik, ctx, c, insp, repo, ns, iname,
-                                                   new_tag, _up_cfg, upstream_src, pull_t)
-                    if _ok:
-                        self._remember_if_known(digest_key, upstream, upstream_src)
+                    job.step("download", "running", "等待镜像落地")
+                    job.log("等待镜像下载完成（最长 %ds）…" % pull_t)
+                    done, note = A.wait_for_image(ik, A.repo_of(c["image"]), new_tag, since,
+                                                  pull_t, ctx)
+                    if done:
+                        size = (note.get("size") or 0) / 1048576.0 if isinstance(note, dict) else 0
+                        job.step("download", "done", "镜像已就绪 %.1f MB" % size)
+                        job.log("镜像下载完成（%.1f MB）" % size)
                     else:
-                        failures.append(c["name"])
-                    continue
-                job.step("download", "failed", "爱快拒绝重新拉取")
-                job.step("update", "failed", "内容落后且无法重新拉取")
-                job.step("verify", "skipped", "容器保持原状")
-                self._remember_if_known(digest_key, upstream, upstream_src)
-                job.log("❌ %s 本地 %s:%s 的内容是旧的，但爱快认为同 tag 的记录已存在、"
-                        "拒绝重新拉取 —— 同名同 tag 的镜像内容无法原地刷新。\n"
-                        "   请到爱快后台「Docker → 本地镜像」删掉 %s 这条记录后重试；"
-                        "或改用「指定版本」换一个 tag。"
-                        % (c["name"], iname, new_tag, iname), level="error")
-                failures.append(c["name"])
-                continue
-
-            # 「切换 tag」但切换原地打转：容器的镜像记录上**同时挂着当前 tag 和目标 tag**
-            # （实测 vaultwarden 的条目就是 `"1.37.3,latest"` —— 容器声明跑 1.37.3，
-            # 这条记录另外还挂着 latest）。这时把容器改成 repo:latest，落到的是
-            # **同一条记录、同一份内容**；爱快又只按「同名同 tag 的记录是否已存在」
-            # 拒拉、**不比对内容**，于是新内容永远进不来。
-            #
-            # 这里要分两种情况，不能一刀切报失败（v1.4.2 的教训是「什么都报失败」，
-            # 反过来「什么都报成功」同样是假话）：
-            #   · 记录里的内容**已经等于上游** → 只是换个标签，重启切过去就是对的；
-            #   · 内容确实是旧的 → 走「搬运」（拉同内容的版本号 tag 再拐回来）。
-            #
-            # 注意与「镜像早已下好、只是容器没挂上去」区分开：那种情况目标 tag 是
-            # **另一条独立记录**（owner 的 tag 串里没有 new_tag），重启是真能切过去的，
-            # 必须继续走原路径，不能误报失败。
-            if already and not using_it:
-                own_tag = (A.image_owner(ik, c["name"]) or {}).get("tag") or ""
-                if A.tag_matches(own_tag, cur_tag) and A.tag_matches(own_tag, new_tag):
-                    _stale2, upstream, _up_cfg2, upstream_src = stale_of(new_tag)
-                    if _stale2 is False:
-                        job.log("ℹ %s 这条镜像记录（%s）本来就含 %s，而且内容已是最新 ——"
-                                " 只需把容器切过去，不必重新下载"
-                                % (iname, own_tag, new_tag))
-                    elif _stale2 is True and new_tag == "latest":
-                        _ok, _msg = self._hoist_latest(job, ik, ctx, c, insp, repo, ns,
-                                                       iname, new_tag, _up_cfg2,
-                                                       upstream_src, pull_t)
-                        if _ok:
-                            self._remember_if_known(digest_key, upstream, upstream_src)
+                        # 超时了，但「超时」有两种完全不同的成因，不能混为一谈：
+                        #   · 真的在下载，只是慢；
+                        #   · **爱快根本没下载**（同名 tag 的记录在，它回成功但一个字节都不下）。
+                        # 再核一次内容：本地已经等于上游 → 本就无需下载，继续核对容器即可
+                        # （这是「假失败」）；确实落后 → 明说爱快没下，别让用户去调超时白折腾
+                        # （引擎卡死时超时调多大都没用）。
+                        _astale, _aup, _acfg, _asrc = stale_of(new_tag)
+                        if _astale is False:
+                            job.step("download", "done", "本地内容已与上游一致，无需下载")
+                            job.log("⚠ 爱快没在 %ds 内刷新拉取时间，但本地内容已与上游一致"
+                                    "（%s），无需下载 —— 继续核对容器"
+                                    % (pull_t, A.norm_digest(_acfg)[:12]), level="warn")
+                            upstream = upstream or _aup
+                            upstream_src = upstream_src or _asrc
                         else:
+                            job.step("download", "failed", note or "超时")
+                            if _astale is True:
+                                job.log("❌ %s 的 %s 没在 %ds 内下载完成，而且本地内容确实落后"
+                                        "于上游（%s ≠ %s）—— 爱快**根本没有真的下载**，"
+                                        "不是「本来就是最新」。\n"
+                                        "   常见原因：下载任务卡在 task_queue（status=3 "
+                                        "progress=10 长期不动）、加速源不通，或 Docker 服务异常。"
+                                        "请到爱快后台看「下载任务」的报错；必要时把 Docker "
+                                        "服务停一下再启动（docker_server down → up）后重试。"
+                                        % (c["name"], new_tag, pull_t,
+                                           A.norm_digest(local_sig(new_tag))[:12] or "无",
+                                           A.norm_digest(_acfg)[:12] or "未知"), level="error")
+                            else:
+                                job.log("❌ %s 的镜像未在 %ds 内下载完成（%s）。本次跳过该容器，"
+                                        "不会用旧镜像重建。%s"
+                                        "若镜像较大或加速源较慢，"
+                                        "可在页面的「设置」里把下载超时调大后重试。"
+                                        % (c["name"], pull_t, note or "超时",
+                                           ("上游已确认存在 %s:%s（命中 %s），所以这是"
+                                            "「爱快没下完」，不是 tag 写错了。"
+                                            % (repo, new_tag, tag_detail))
+                                           if tag_state == "yes" else ""),
+                                        level="error")
                             failures.append(c["name"])
-                        continue
-                    else:
-                        job.step("download", "skipped", "爱快拒绝重新拉取")
-                        job.step("update", "failed", "未能切到 %s" % new_tag)
-                        job.step("verify", "skipped", "容器保持原状")
-                        self._remember_if_known(digest_key, upstream, upstream_src)
-                        job.log(
-                            "❌ %s 没能切到 %s：它在爱快上的镜像记录（%s）已经同时挂着 "
-                            "%s 和 %s 两个标签，且是**同一份内容** —— 改成 %s:%s 只是换个"
-                            "标签，容器不会真的变新。而爱快认为「%s」本地已存在、拒绝重新"
-                            "拉取（已存在相同内容），新内容也就永远进不来。\n"
-                            "   请到爱快后台「Docker → 本地镜像」里删掉 %s 这条记录后重试；"
-                            "或者改成更新到具体版本号 tag。"
-                            % (c["name"], new_tag, own_tag, cur_tag, new_tag, iname,
-                               new_tag, iname, iname),
+                            continue
+
+                # 落地内容核对：下载「完成」（install 时间刷新）不等于内容正确 ——
+                # 加速源缓存滞后时，拉到的可能是旧内容。已知上游 config digest 时，
+                # 本地内容必须与上游一致才继续；不一致就停下如实失败，绝不把容器
+                # 切到旧内容还报成功、更不写 digest 基准。判不了（上游指纹拿不到）
+                # 时才退回旧口径继续。
+                _lstale, _lup, _lcfg, _lsrc = stale_of(new_tag)
+                if _lup:
+                    upstream = upstream or _lup
+                    upstream_src = upstream_src or _lsrc
+                if _lstale is True:
+                    job.step("download", "failed", "落地内容与上游不一致")
+                    job.step("update", "skipped", "未改动容器")
+                    job.step("verify", "skipped", "容器保持原状")
+                    job.log("❌ %s:%s 落地后的内容（%s）与上游（%s，命中 %s）不一致，"
+                            "多半是加速源缓存滞后。本次不切换容器、不写基准，"
+                            "稍后重试或换加速源后再更新。"
+                            % (iname, new_tag,
+                               A.norm_digest(local_sig(new_tag))[:12] or "无",
+                               A.norm_digest(_lcfg)[:12], _lsrc or "上游"),
                             level="error")
-                        failures.append(c["name"])
-                        continue
+                    failures.append(c["name"])
+                    continue
 
-            if already:
-                job.log("镜像 %s:%s 已在本地，但容器当前挂在 %s 上 → 跳过下载，直接重启切过去"
-                        % (iname, new_tag, cur_tag),
-                        level="warn")
-
-            # 4. 等下载（镜像本来就在本地时无需等待）
-            if already:
-                job.step("download", "done", "镜像已在本地，跳过等待")
-            else:
-                job.step("download", "running", "等待镜像落地")
-                job.log("等待镜像下载完成（最长 %ds）…" % pull_t)
-                done, note = A.wait_for_image(ik, A.repo_of(c["image"]), new_tag, since,
-                                              pull_t, ctx)
-                if done:
-                    size = (note.get("size") or 0) / 1048576.0 if isinstance(note, dict) else 0
-                    job.step("download", "done", "镜像已就绪 %.1f MB" % size)
-                    job.log("镜像下载完成（%.1f MB）" % size)
-                else:
-                    # 超时了，但「超时」有两种完全不同的成因，不能混为一谈：
-                    #   · 真的在下载，只是慢；
-                    #   · **爱快根本没下载**（同名 tag 的记录在，它回成功但一个字节都不下）。
-                    # 再核一次内容：本地已经等于上游 → 本就无需下载，继续核对容器即可
-                    # （这是「假失败」）；确实落后 → 明说爱快没下，别让用户去调超时白折腾
-                    # （引擎卡死时超时调多大都没用）。
-                    _astale, _aup, _acfg, _asrc = stale_of(new_tag)
-                    if _astale is False:
-                        job.step("download", "done", "本地内容已与上游一致，无需下载")
-                        job.log("⚠ 爱快没在 %ds 内刷新拉取时间，但本地内容已与上游一致"
-                                "（%s），无需下载 —— 继续核对容器"
-                                % (pull_t, A.norm_digest(_acfg)[:12]), level="warn")
-                        upstream = upstream or _aup
-                        upstream_src = upstream_src or _asrc
-                    else:
-                        job.step("download", "failed", note or "超时")
+                # 爱快对「已是最新」的镜像有时报错、有时只是重新登记并刷新 install 时间，
+                # 所以不能只看错误或时间戳。比对镜像 ID（内容指纹）才可靠。
+                # 但要带上 using_it：**只有容器本来就在用这个 tag 时**，
+                # 「ID 没变」才等价于「无需重启」；容器挂在别的 tag 上时，
+                # 哪怕目标镜像 ID 一个字都没变，也必须重启才能切过去。
+                sig_after = A.image_signature(ik, repo, new_tag)
+                if sig_before and sig_after and sig_after == sig_before and using_it:
+                    job.step("update", "skipped", "镜像内容未变化，跳过重启")
+                    job.step("verify", "skipped", "容器保持原状")
+                    if _lstale is False:
                         self._remember_if_known(digest_key, upstream, upstream_src)
-                        if _astale is True:
-                            job.log("❌ %s 的 %s 没在 %ds 内下载完成，而且本地内容确实落后"
-                                    "于上游（%s ≠ %s）—— 爱快**根本没有真的下载**，"
-                                    "不是「本来就是最新」。\n"
-                                    "   常见原因：下载任务卡在 task_queue（status=3 "
-                                    "progress=10 长期不动）、加速源不通，或 Docker 服务异常。"
-                                    "请到爱快后台看「下载任务」的报错；必要时把 Docker "
-                                    "服务停一下再启动（docker_server down → up）后重试。"
-                                    % (c["name"], new_tag, pull_t,
-                                       A.norm_digest(local_sig(new_tag))[:12] or "无",
-                                       A.norm_digest(_acfg)[:12] or "未知"), level="error")
-                        else:
-                            job.log("❌ %s 的镜像未在 %ds 内下载完成（%s）。本次跳过该容器，"
-                                    "不会用旧镜像重建。%s"
-                                    "若镜像较大或加速源较慢，"
-                                    "可在页面的「设置」里把下载超时调大后重试。"
-                                    % (c["name"], pull_t, note or "超时",
-                                       ("上游已确认存在 %s:%s（命中 %s），所以这是"
-                                        "「爱快没下完」，不是 tag 写错了。"
-                                        % (repo, new_tag, tag_detail))
-                                       if tag_state == "yes" else ""),
-                                    level="error")
-                        failures.append(c["name"])
-                        continue
+                    cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
+                    job.log("✅ %s 已是最新版本（镜像 ID 未变），未做任何改动（当前：%s）"
+                            % (c["name"], cur.get("status") or "运行中"))
+                    continue
 
-            # 爱快对「已是最新」的镜像有时报错、有时只是重新登记并刷新 install 时间，
-            # 所以不能只看错误或时间戳。比对镜像 ID（内容指纹）才可靠。
-            # 但要带上 using_it：**只有容器本来就在用这个 tag 时**，
-            # 「ID 没变」才等价于「无需重启」；容器挂在别的 tag 上时，
-            # 哪怕目标镜像 ID 一个字都没变，也必须重启才能切过去。
-            sig_after = A.image_signature(ik, repo, new_tag)
-            if sig_before and sig_after and sig_after == sig_before and using_it:
-                job.step("update", "skipped", "镜像内容未变化，跳过重启")
-                job.step("verify", "skipped", "容器保持原状")
+                # 5. 就地更新。update 前重读容器+inspect 重拼 payload：
+                # 计划快照是任务开始时读的，拉取最长等十几分钟，期间容器可能被
+                # 改配置/重建（id 变）/删除。拿陈旧 id 下发会静默空操作，拿陈旧
+                # 配置下发会把人工变更覆盖回去。快照 p_orig 同步刷新。
+                job.step("update", "running", "就地更新容器")
+                try:
+                    _c_fresh = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"])
+                    if not _c_fresh:
+                        raise A.IKuaiError("容器在等待下载期间消失了")
+                    _insp_fresh = A.get_inspect(ik, _c_fresh["id"])
+                    payload, _unmapped2 = A.container_payload(_c_fresh, _insp_fresh,
+                                                              tag=new_tag)
+                    p_orig, _ = A.container_payload(_c_fresh, _insp_fresh)
+                    c = _c_fresh
+                except Exception as e:                          # noqa: BLE001
+                    job.step("update", "failed", "重读容器失败")
+                    job.step("verify", "skipped", "未改动容器")
+                    job.log("❌ %s 更新前重读容器失败（%s），为避免用陈旧配置重建，"
+                            "本次跳过该容器" % (c["name"], e), level="error")
+                    failures.append(c["name"])
+                    continue
+                job.log("就地更新容器（docker_container.update，不删容器、配置保留）")
+                _upd_ok, _upd_why = self._update_container(job, ik, payload, p_orig,
+                                                           new_tag)
+                if not _upd_ok:
+                    job.step("update", "failed", "update 异常")
+                    job.step("verify", "failed", _upd_why)
+                    job.log("❌ %s %s" % (c["name"], _upd_why), level="error")
+                    failures.append(c["name"])
+                    continue
+                job.step("update", "done", "更新指令已下发")
+
+                # 6. 验证
+                job.step("verify", "running", "等待容器启动")
+                after = None
+                # 轮询几次而不是死等固定秒数：容器小的话几百毫秒就起来了，
+                # 大的（如 vaultwarden、clash）可能要十几秒。
+                for _ in range(8):
+                    time.sleep(2)
+                    after = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"])
+                    if after and after.get("state") == "running":
+                        break
+                if not after:
+                    # 爱快 update 是「先删后建」，建失败会连容器一起没掉（线上真踩过）。
+                    restored = restore_container(ik, job, p_orig)
+                    job.step("verify", "failed",
+                             "容器一度消失，已按原配置重建" if restored else "容器丢失且重建失败")
+                    if restored:
+                        job.log("⚠ %s 这次切换没成功，但容器已按原配置（%s）重建，服务不受影响；"
+                                "可以稍后再点一次更新"
+                                % (c["name"], p_orig.get("image")), level="warn")
+                    failures.append(c["name"])
+                    continue
+                if after.get("state") != "running":
+                    job.step("verify", "failed", "状态 %s" % after.get("status"))
+                    job.log("❌ %s 更新后状态异常：%s（请到爱快后台查看容器日志）"
+                            % (c["name"], after.get("status")), level="error")
+                    failures.append(c["name"])
+                    continue
+                # 关键核对：容器是不是**真的**切到了新镜像。
+                # 爱快 update 是异步的，而且容器自身的 image 字段常常不带 tag
+                # （实测 lucky 就是 gdy666/lucky），光看「容器 Up」会把
+                # 「重建了但仍跑旧镜像」误判成成功 —— 这个坑已经踩过一次。
+                # 镜像条目的 containers 字段记录占用关系，是唯一可靠依据；
+                # 它有轻微滞后，所以多轮几次。
+                owner, ok_owner = None, False
+                for _ in range(4):
+                    owner = A.image_owner(ik, c["name"])
+                    ok_owner = bool(owner and A.tag_matches(owner.get("tag"), new_tag))
+                    if ok_owner:
+                        break
+                    time.sleep(2)
+                ok_image = A.tag_matches(A.split_image(after.get("image") or "")[2], new_tag)
+                if not ok_owner and not ok_image:
+                    shown = "%s:%s" % (owner.get("repo"), owner.get("tag")) if owner else "未知镜像"
+                    job.step("verify", "failed", "仍挂在 %s" % (owner.get("tag") if owner else "?"))
+                    job.log("❌ %s 重建后仍挂在 %s 上，没切到 %s —— 容器可能被用旧镜像重建了，"
+                            "请到爱快后台核对容器的镜像 tag"
+                            % (c["name"], shown, new_tag), level="error")
+                    failures.append(c["name"])
+                    continue
+                if not ok_owner:
+                    job.log("⚠ 镜像占用关系还没刷新（容器已指向 %s），不影响使用" % new_tag,
+                            level="warn")
+                # 启动日志核查：容器 Up ≠ 进程在干活。
+                # 实测踩过的坑：lucky 2.20→2.27 镜像的 entrypoint 从 /app/lucky
+                # 换成了 /app/start.sh，而容器里保存的旧 cmd 被原样回填后污染了
+                # 启动脚本（它用 ps|grep 判断"lucky 是否在跑"，匹配到了自己），
+                # 结果容器一直 Up、内存只有几十 KB、进程从未启动、端口不监听，
+                # 工具却因为只看了 state=running 而报成功。补上这道核查。
+                logs = A.get_container_logs(ik, after["id"], limit=12)
+                if logs:
+                    job.log("容器启动日志（末 %d 行）：" % len(logs))
+                    for line in logs[-6:]:
+                        job.log("  │ " + line)
+                else:
+                    job.log("⚠ %s 已重建且处于 running，但容器没有任何日志输出，"
+                            "无法确认服务真的在跑 —— 请到爱快后台核对容器日志，"
+                            "重点看镜像的启动参数（cmd/入口）是否还适用于新版本"
+                            % c["name"], level="warn")
+                job.step("verify", "done", "%s · %s" % (after.get("status") or "running", new_tag))
                 self._remember_if_known(digest_key, upstream, upstream_src)
-                cur = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"]) or {}
-                job.log("✅ %s 已是最新版本（镜像 ID 未变），未做任何改动（当前：%s）"
-                        % (c["name"], cur.get("status") or "运行中"))
-                continue
-
-            # 5. 就地更新
-            job.step("update", "running", "就地更新容器")
-            job.log("就地更新容器（docker_container.update，不删容器、配置保留）")
-            ik.call("docker_container", "update", payload)
-            job.step("update", "done", "更新指令已下发")
-
-            # 6. 验证
-            job.step("verify", "running", "等待容器启动")
-            after = None
-            # 轮询几次而不是死等固定秒数：容器小的话几百毫秒就起来了，
-            # 大的（如 vaultwarden、clash）可能要十几秒。
-            for _ in range(8):
-                time.sleep(2)
-                after = {x["name"]: x for x in A.get_containers(ik)}.get(c["name"])
-                if after and after.get("state") == "running":
-                    break
-            if not after:
-                # 爱快 update 是「先删后建」，建失败会连容器一起没掉（线上真踩过）。
-                restored = restore_container(ik, job, p_orig)
-                job.step("verify", "failed",
-                         "容器一度消失，已按原配置重建" if restored else "容器丢失且重建失败")
-                if restored:
-                    job.log("⚠ %s 这次切换没成功，但容器已按原配置（%s）重建，服务不受影响；"
-                            "可以稍后再点一次更新"
-                            % (c["name"], p_orig.get("image")), level="warn")
-                failures.append(c["name"])
-                continue
-            if after.get("state") != "running":
-                job.step("verify", "failed", "状态 %s" % after.get("status"))
-                job.log("❌ %s 更新后状态异常：%s（请到爱快后台查看容器日志）"
-                        % (c["name"], after.get("status")), level="error")
-                failures.append(c["name"])
-                continue
-            # 关键核对：容器是不是**真的**切到了新镜像。
-            # 爱快 update 是异步的，而且容器自身的 image 字段常常不带 tag
-            # （实测 lucky 就是 gdy666/lucky），光看「容器 Up」会把
-            # 「重建了但仍跑旧镜像」误判成成功 —— 这个坑已经踩过一次。
-            # 镜像条目的 containers 字段记录占用关系，是唯一可靠依据；
-            # 它有轻微滞后，所以多轮几次。
-            owner, ok_owner = None, False
-            for _ in range(4):
-                owner = A.image_owner(ik, c["name"])
-                ok_owner = bool(owner and A.tag_matches(owner.get("tag"), new_tag))
-                if ok_owner:
-                    break
-                time.sleep(2)
-            ok_image = A.tag_matches(A.split_image(after.get("image") or "")[2], new_tag)
-            if not ok_owner and not ok_image:
-                shown = "%s:%s" % (owner.get("repo"), owner.get("tag")) if owner else "未知镜像"
-                job.step("verify", "failed", "仍挂在 %s" % (owner.get("tag") if owner else "?"))
-                job.log("❌ %s 重建后仍挂在 %s 上，没切到 %s —— 容器可能被用旧镜像重建了，"
-                        "请到爱快后台核对容器的镜像 tag"
-                        % (c["name"], shown, new_tag), level="error")
-                failures.append(c["name"])
-                continue
-            if not ok_owner:
-                job.log("⚠ 镜像占用关系还没刷新（容器已指向 %s），不影响使用" % new_tag,
-                        level="warn")
-            # 启动日志核查：容器 Up ≠ 进程在干活。
-            # 实测踩过的坑：lucky 2.20→2.27 镜像的 entrypoint 从 /app/lucky
-            # 换成了 /app/start.sh，而容器里保存的旧 cmd 被原样回填后污染了
-            # 启动脚本（它用 ps|grep 判断"lucky 是否在跑"，匹配到了自己），
-            # 结果容器一直 Up、内存只有几十 KB、进程从未启动、端口不监听，
-            # 工具却因为只看了 state=running 而报成功。补上这道核查。
-            logs = A.get_container_logs(ik, after["id"], limit=12)
-            if logs:
-                job.log("容器启动日志（末 %d 行）：" % len(logs))
-                for line in logs[-6:]:
-                    job.log("  │ " + line)
-            else:
-                job.log("⚠ %s 已重建且处于 running，但容器没有任何日志输出，"
-                        "无法确认服务真的在跑 —— 请到爱快后台核对容器日志，"
-                        "重点看镜像的启动参数（cmd/入口）是否还适用于新版本"
-                        % c["name"], level="warn")
-            job.step("verify", "done", "%s · %s" % (after.get("status") or "running", new_tag))
-            self._remember_if_known(digest_key, upstream, upstream_src)
-            job.log("✅ %s → %s:%s   状态：%s"
-                    % (c["name"], (owner or {}).get("repo") or c["repo"], new_tag,
-                       after.get("status")))
+                job.log("✅ %s → %s:%s   状态：%s"
+                        % (c["name"], (owner or {}).get("repo") or c["repo"], new_tag,
+                           after.get("status")))
+            except Exception as e:                          # noqa: BLE001
+                job.log("❌ %s 处理时出现未预期异常（%s: %s），跳过该容器、其余继续"
+                        % (c["name"], type(e).__name__, e), level="error")
+                if c["name"] not in failures:
+                    failures.append(c["name"])
 
         if failures:
             return False, ("处理 %d 个容器，其中 %d 个未成功：%s"
-                           % (len(plans), len(failures), "、".join(failures)))
-        return True, "完成 %d 个容器的更新" % len(plans)
+                           % (len(targets), len(failures), "、".join(failures)))
+        return True, "完成 %d 个容器的更新" % len(targets)
 
     # -- 搬运：把 latest 落后的内容弄进本地 ---------------------------------
     @staticmethod
@@ -1033,20 +1217,40 @@ class JobManager(object):
                     level="warn")
             return False, "搬运用的镜像没下载完"
         sig_vt = A.image_signature(ik, repo, vt)
-        if A.norm_digest(sig_vt) and not A.same_content(sig_vt, target_cfg):
-            job.log("⚠ %s:%s 落地后的内容指纹（%s）与上游 %s 对不上，可能源缓存滞后；"
-                    "继续搬运，最后会再核一次" % (iname, vt, A.norm_digest(sig_vt)[:12],
-                                                new_tag), level="warn")
+        if not A.same_content(sig_vt, target_cfg):
+            # 落地内容对不上就停：把容器切到一份内容不明的镜像，比停在旧版更糟。
+            job.step("download", "failed", "落地内容与上游不一致")
+            job.step("update", "skipped", "未改动容器")
+            job.step("verify", "skipped", "容器保持原状")
+            job.log("❌ %s:%s 落地后的内容指纹（%s）与上游 %s（%s）对不上，"
+                    "多半是加速源缓存滞后。搬运停下，容器未改动；"
+                    "稍后重试或换加速源后再更新。"
+                    % (iname, vt, A.norm_digest(sig_vt)[:12] or "无内容",
+                       new_tag, A.norm_digest(target_cfg)[:12]), level="error")
+            return False, "搬运用的镜像落地内容与上游不一致"
         job.step("download", "done", "已备好 %s:%s" % (iname, vt))
 
         # 3. 容器临时切到版本号 tag
         job.step("update", "running", "临时切到 %s:%s" % (iname, vt))
         # 用**当前**容器重新拼 payload：这份快照要带着最新 id，后面第 6 步同理
         _c_now = self._live(ik, name, c)
-        _insp_now = A.get_inspect(ik, _c_now.get("id"))
-        p_vt, _ = A.container_payload(_c_now, _insp_now, tag=vt)
-        p_back, _ = A.container_payload(_c_now, _insp_now)   # 原 tag，用来兜底重建
-        ik.call("docker_container", "update", p_vt)
+        try:
+            _insp_now = A.get_inspect(ik, _c_now.get("id"))
+            p_vt, _ = A.container_payload(_c_now, _insp_now, tag=vt)
+            p_back, _ = A.container_payload(_c_now, _insp_now)   # 原 tag，用来兜底重建
+        except Exception as e:                              # noqa: BLE001
+            job.step("update", "failed", "重读容器配置失败")
+            job.step("verify", "skipped", "未改动容器")
+            job.log("❌ %s 搬运前重读配置失败（%s），为避免用残缺配置重建，"
+                    "搬运停下、容器保持原状" % (name, e), level="error")
+            return False, "重读容器配置失败"
+        _upd_ok, _upd_why = self._update_container(job, ik, p_vt, p_back, vt)
+        if not _upd_ok:
+            job.step("update", "failed", "没能临时切到 %s" % vt)
+            job.step("verify", "failed", _upd_why)
+            job.log("❌ %s %s。搬运停下，latest 还没修好" % (name, _upd_why),
+                    level="error")
+            return False, _upd_why
         ok_vt, why = self._wait_running(ik, name, vt)
         if not ok_vt:
             job.step("update", "failed", "没能临时切到 %s" % vt)
@@ -1100,10 +1304,16 @@ class JobManager(object):
                     % (iname, new_tag, pull_t, note2 if isinstance(note2, str) else "超时",
                        iname, vt), level="error")
             return False, "重新拉取 latest 未完成"
-        if A.norm_digest(sig_lt) and not A.same_content(sig_lt, target_cfg):
-            job.log("⚠ 新落地的 %s 内容指纹（%s）仍与上游 %s 不一致，可能命中了缓存不"
-                    "同步的加速源" % (new_tag, A.norm_digest(sig_lt)[:12],
-                                    A.norm_digest(target_cfg)[:12]), level="warn")
+        if not A.same_content(sig_lt, target_cfg):
+            job.step("download", "failed", "latest 落地内容与上游不一致")
+            job.step("verify", "skipped", "容器停在 %s" % vt)
+            job.log("❌ 新落地的 %s 内容指纹（%s）与上游（%s）不一致，"
+                    "多半命中了缓存不同步的加速源。不切回 latest —— "
+                    "容器继续跑 %s:%s，内容已是最新、服务正常；"
+                    "稍后重试一次更新即可跟上 latest。"
+                    % (new_tag, A.norm_digest(sig_lt)[:12] or "无内容",
+                       A.norm_digest(target_cfg)[:12], iname, vt), level="error")
+            return False, "latest 落地内容与上游不一致"
         job.step("download", "done", "%s:%s 已就绪" % (iname, new_tag))
 
         # 6. 容器切回 latest
@@ -1111,10 +1321,24 @@ class JobManager(object):
         # 🔴 必须重读容器：第 3 步的 update 已经重建过容器，id 变了。
         # 拿旧 id 下发，爱快回 Success 却什么都不做（实测），容器会停在版本号 tag 上。
         _c_now2 = self._live(ik, name, c)
-        _insp2 = A.get_inspect(ik, _c_now2.get("id"))
-        p_lt, _ = A.container_payload(_c_now2, _insp2, tag=new_tag)
-        p_back2, _ = A.container_payload(_c_now2, _insp2, tag=vt)
-        ik.call("docker_container", "update", p_lt)
+        try:
+            _insp2 = A.get_inspect(ik, _c_now2.get("id"))
+            p_lt, _ = A.container_payload(_c_now2, _insp2, tag=new_tag)
+            p_back2, _ = A.container_payload(_c_now2, _insp2, tag=vt)
+        except Exception as e:                              # noqa: BLE001
+            job.step("update", "failed", "重读容器配置失败")
+            job.step("verify", "skipped", "容器停在 %s" % vt)
+            job.log("❌ %s 切回前重读配置失败（%s）。容器继续跑 %s:%s，"
+                    "内容已是最新、服务正常；稍后重试一次更新即可跟上 latest。"
+                    % (name, e, iname, vt), level="error")
+            return False, "重读容器配置失败"
+        _upd_ok, _upd_why = self._update_container(job, ik, p_lt, p_back2, new_tag)
+        if not _upd_ok:
+            job.step("update", "failed", "没能切回 %s" % new_tag)
+            job.step("verify", "failed", _upd_why)
+            job.log("❌ %s %s。镜像内容已经是最新的了（%s:%s 与 %s 内容相同）"
+                    % (name, _upd_why, iname, vt, new_tag), level="error")
+            return False, _upd_why
         ok_lt, why_lt = self._wait_running(ik, name, new_tag)
         if not ok_lt:
             job.step("update", "failed", "没能切回 %s" % new_tag)
@@ -1481,10 +1705,12 @@ class JobManager(object):
         return (self._load_state().get(key) or {}).get("digest")
 
     def _remember_if_known(self, key, digest, reg):
-        """只有真查到上游 digest 才写回，避免用空值盖掉已有基准。
+        """只有确认本地内容已等于上游时才写回基准。
 
-        自动更新就是靠这个基准判断「上游到底变没变」，一旦被空值覆盖，
-        下次定时任务就会认为「没有历史记录」而多做一次无谓的拉取。
+        自动更新靠这个基准判断「上游到底变没变」。失败路径（下载超时、
+        删记录失败、内容落后却拉不下来）绝不能写：基准被推进到上游新值后，
+        退回 manifest 基准判定时会判「已最新」跳过更新，失败被自我消化。
+        调用方只应在成功/确认一致的路径调用这里。
         """
         if digest:
             self._remember_digest(key, digest, reg)

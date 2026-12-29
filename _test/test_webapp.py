@@ -1019,7 +1019,10 @@ print("\n=== 33b. 同一个 tag 的内容真的落后：能删就删了重下，
 #   · 被容器占用 → del 会被安全阀拦下（删记录会连带删容器，10-22 出过事故），
 #     此时如实报失败并指路，绝不拿旧镜像重建假装成功。
 _clash33 = [c for c in mock_router.FAKE.containers if c["name"] == "clash"][0]
-_clash33["image"] = "dreamacro/clash:2.0.0"
+# 容器声明 latest、目标 2.0.0 记录真空着（没容器声明它）→ 可以删了重下。
+# 若容器自己就声明 2.0.0 而记录 containers 字段为空，那是占用关系滞后，
+# 中-10 交叉验证会拒删（见 53 节），不能靠删在用记录来刷新内容。
+_clash33["image"] = "dreamacro/clash:latest"
 mock_router.FAKE.images = [i for i in mock_router.FAKE.images
                            if i["name"] != "dreamacro/clash"]
 mock_router.FAKE.images.append({
@@ -2148,6 +2151,300 @@ _Sched52(server.STORE, _mgr52)._fire(
     {"id": "x52", "name": "更新52", "mode": "update", "targets": ["clash"],
      "tag": "", "every": 360, "at": "03:30", "next_run": 0}, time.time())
 ok("定时自动更新不套豁免名单", _mgr52.kw.get("check_exclude") is None, _mgr52.kw)
+
+print("\n=== 53. 第二批：更新安全核心（高-2/4、中-5/6/7/10/11/12） ===")
+
+
+def _reset53(clash_image="dreamacro/clash:latest", clash_id=None):
+    mock_router.FAKE.update_fault = {}
+    mock_router.FAKE.install_error = set()
+    mock_router.FAKE.install_id_override = {}
+    mock_router.FAKE.install_mutate = {}
+    mock_router.FAKE.fail_inspect_ids = set()
+    mock_router.FAKE.inspect_data = {}
+    mock_router.FAKE.add_state = None
+    mock_router.FAKE.update_calls = []
+    mock_router.FAKE.install_calls = []
+    mock_router.FAKE.add_calls = []
+    mock_router.FAKE.del_calls = []
+    _names = [c["name"] for c in mock_router.FAKE.containers]
+    if "clash" not in _names:
+        mock_router.FAKE.containers.append({
+            "id": "aaaa1111bbbb", "name": "clash", "image": clash_image,
+            "state": "running", "status": "Up 3 days", "interface": "doc_docker",
+            "ipaddr": "192.168.3.2", "ip6addr": "", "auto_start": 1,
+            "mounts": "/vol1/1000/clash:/root/.config", "ports": [],
+            "env": "TZ=Asia%2FShanghai", "cmd": "", "comment": "", "image_logo": ""})
+    for _c in mock_router.FAKE.containers:
+        if _c["name"] == "clash":
+            _c["image"] = clash_image
+            _c["state"] = "running"
+            _c["status"] = "Up 3 days"
+            _c["mounts"] = "/vol1/1000/clash:/root/.config"
+        if _c["name"] == "vaultwarden":
+            _c["image"] = "vaultwarden/server:1.37.3"
+            _c["state"] = "running"
+    mock_router.FAKE.images = [
+        i for i in mock_router.FAKE.images
+        if i["name"] not in ("dreamacro/clash", "vaultwarden/server")]
+    mock_router.FAKE.images.append({
+        "name": "dreamacro/clash", "tag": "latest",
+        "id": clash_id or mock_router.NEW_ID,
+        "install": int(time.time()) - 3600, "created": int(time.time()) - 3600,
+        "size": 1, "namespace": "dreamacro",
+        "containers": [{"name": "clash", "state": "running"}]})
+    mock_router.FAKE.images.append({
+        "name": "vaultwarden/server", "tag": "1.37.3,latest",
+        "id": "sha256:" + "2" * 64, "install": 0,
+        "created": int(time.time()) - 3600, "size": 1,
+        "namespace": "vaultwarden",
+        "containers": [{"name": "vaultwarden", "state": "running"}]})
+    mock_router.FAKE.configs["dreamacro/clash:latest"] = mock_router.NEW_ID
+    mock_router.FAKE.configs["dreamacro/clash:2.9.0"] = mock_router.NEW_ID
+    mock_router.FAKE.tags["dreamacro/clash"] = ["latest", "2.9.0", "3.0.0"]
+
+
+def _log53(job_id):
+    return " ".join(x.get("message") or "" for x in
+                    _jobs_mod.JobManager._extract_logs(server.MANAGER.jobs[job_id]))
+
+
+def _clash53():
+    return {c["name"]: c for c in mock_router.FAKE.containers}.get("clash")
+
+
+# --- 高-2：update 异常三形态 ---
+_reset53()
+mock_router.FAKE.update_fault = {"clash": "drop_error"}
+_j = server.MANAGER.create("update", ["clash"], "2.9.0", auto=False)
+_job = wait_job(_j.id)
+ok("高-2 update 异常+容器消失：任务判失败", _job["ok"] is False, _job.get("message"))
+ok("高-2 消失容器已按快照重建且在跑",
+   _clash53() is not None and _clash53()["state"] == "running"
+   and _clash53()["image"] == "dreamacro/clash:latest", _clash53())
+ok("高-2 日志说明异常回读与重建", "回读" in _log53(_j.id) and "重建" in _log53(_j.id),
+   _log53(_j.id)[-300:])
+
+_reset53()
+mock_router.FAKE.update_fault = {"clash": "error_keep"}
+_j = server.MANAGER.create("update", ["clash"], "2.9.0", auto=False)
+_job = wait_job(_j.id)
+ok("高-2 update 异常+未生效：判失败且容器原样",
+   _job["ok"] is False and _clash53()["image"] == "dreamacro/clash:latest",
+   _job.get("message"))
+ok("高-2 未消失时不乱重建", not mock_router.FAKE.add_calls, mock_router.FAKE.add_calls)
+
+_reset53()
+mock_router.FAKE.update_fault = {"clash": "error_applied"}
+_j = server.MANAGER.create("update", ["clash"], "2.9.0", auto=False)
+_job = wait_job(_j.id)
+ok("高-2 update 异常但已生效：回读确认后按成功",
+   _job["ok"] is True and _clash53()["image"] == "dreamacro/clash:2.9.0",
+   _job.get("message"))
+
+# --- 中-6：单容器隔离 ---
+_reset53()
+_j = server.MANAGER.create("update", ["不存在的容器53", "clash"], "2.9.0", auto=False)
+_job = wait_job(_j.id)
+ok("中-6 目标缺失不中断整批（clash 照常更新）",
+   _job["ok"] is False and _clash53()["image"] == "dreamacro/clash:2.9.0"
+   and "不存在的容器53" in (_job.get("message") or ""), _job.get("message"))
+
+_reset53()
+mock_router.FAKE.install_error = {"dreamacro/clash"}
+_j = server.MANAGER.create("update", ["clash", "vaultwarden"], "latest", auto=False)
+_job = wait_job(_j.id)
+_vw53 = {c["name"]: c for c in mock_router.FAKE.containers}["vaultwarden"]
+ok("中-6 install 异常只记该容器失败、其余继续",
+   _job["ok"] is False and _vw53["image"] == "vaultwarden/server:latest",
+   _job.get("message"))
+
+# --- 高-4：重建验证 running+tag ---
+_reset53()
+mock_router.FAKE.containers = [c for c in mock_router.FAKE.containers
+                               if c["name"] != "clash"]
+mock_router.FAKE.add_state = "created"
+_j53 = _JobStub()
+try:
+    _ok53 = _jobs_mod.restore_container(_ik, _j53, _snapshot("vaultwarden") | {
+        "name": "clash", "image": "dreamacro/clash:latest"},
+        tries=1, gap=0, poll=0.01)
+except TypeError:   # 旧代码无 poll 参数（反向验证时）
+    _ok53 = _jobs_mod.restore_container(_ik, _j53, _snapshot("vaultwarden") | {
+        "name": "clash", "image": "dreamacro/clash:latest"}, tries=1, gap=0)
+# _snapshot 取的是 vaultwarden 的字段，name/image 已覆盖；重点看判定
+ok("高-4 重建后卡 Created 不算恢复", _ok53 is False, _j53.lines)
+ok("高-4 卡 Created 明确报错并提示 IPAM",
+   any("状态异常" in m and "IPAM" in m for _, m in _j53.lines), _j53.lines)
+ok("高-4 不谎报服务已恢复",
+   not any("服务已恢复" in m for _, m in _j53.lines), _j53.lines)
+_adds53 = len(mock_router.FAKE.add_calls)
+_j53b = _JobStub()
+try:
+    _ok53b = _jobs_mod.restore_container(_ik, _j53b, _snapshot("vaultwarden") | {
+        "name": "clash", "image": "dreamacro/clash:latest"},
+        tries=1, gap=0, poll=0.01)
+except TypeError:
+    _ok53b = _jobs_mod.restore_container(_ik, _j53b, _snapshot("vaultwarden") | {
+        "name": "clash", "image": "dreamacro/clash:latest"}, tries=1, gap=0)
+ok("高-4 容器存在但状态异常时不重复新建",
+   _ok53b is False and len(mock_router.FAKE.add_calls) == _adds53, _j53b.lines)
+_reset53()
+
+# --- 中-12：inspect 失败即失败 + 数值归一化 ---
+try:
+    mock_router.FAKE.fail_inspect_ids = {_clash53()["id"]}
+    _raised53 = False
+    try:
+        A.get_inspect(_ik, _clash53()["id"])
+    except A.IKuaiError:
+        _raised53 = True
+    ok("中-12 inspect 失败抛错不静默降级", _raised53)
+    mock_router.FAKE.update_calls = []
+    _j = server.MANAGER.create("update", ["clash", "vaultwarden"], None, auto=False)
+    _job = wait_job(_j.id)
+    ok("中-12 inspect 失败只跳过该容器、其余继续",
+       _job["ok"] is False and "clash" in (_job.get("message") or "")
+       and not [u for u in mock_router.FAKE.update_calls
+                if u.get("name") == "clash"], _job.get("message"))
+finally:
+    mock_router.FAKE.fail_inspect_ids = set()
+try:
+    _p53, _ = A.container_payload(
+        {"name": "x", "id": "y", "image": "demo/app:1.0"},
+        {"memory": "512m", "file_size": "10m", "file_num": "3",
+         "cpushares": "512"})
+except Exception as _e53:    # 旧代码直接 ValueError（反向验证时）
+    _p53 = {"error": str(_e53)}
+ok("中-12 带单位数值归一化且 file_num 从 inspect 读",
+   _p53.get("memory") == 512 * 1024 * 1024
+   and _p53.get("file_size") == 10 * 1024 * 1024
+   and _p53.get("file_num") == 3 and _p53.get("cpushares") == 512, _p53)
+try:
+    A.container_payload({"name": "x", "id": "y", "image": "demo/app:1.0"},
+                        {"file_size": "abc"})
+    _bad53 = False
+except A.IKuaiError:
+    _bad53 = True
+except Exception:           # 旧代码抛 ValueError，不算明确报错
+    _bad53 = False
+ok("中-12 无法解析的数值明确报错不猜值", _bad53)
+
+# --- 中-10：删镜像交叉验证 ---
+_reset53()
+mock_router.FAKE.containers.append({
+    "id": "cross53", "name": "crossy", "image": "demo/cross:1.0",
+    "state": "running", "status": "Up", "interface": "doc_docker",
+    "ipaddr": "", "ip6addr": "", "auto_start": 1, "mounts": "", "ports": [],
+    "env": "", "cmd": "", "comment": "", "image_logo": ""})
+mock_router.FAKE.images.append({
+    "name": "demo/cross", "tag": "1.0", "id": mock_router.MID_ID,
+    "install": int(time.time()), "created": int(time.time()), "size": 1,
+    "namespace": "demo", "containers": []})   # 占用字段滞后为空
+mock_router.FAKE.del_calls = []
+_ok53, _d53 = A.del_local_image(_ik, "demo/cross", "1.0")
+ok("中-10 containers 字段滞后时交叉验证仍拒删在用记录",
+   _ok53 is False and not mock_router.FAKE.del_calls, _d53)
+mock_router.FAKE.images.append({
+    "name": "demo/merged", "tag": "1.0,2.0", "id": mock_router.MID_ID,
+    "install": int(time.time()), "created": int(time.time()), "size": 1,
+    "namespace": "demo", "containers": []})
+_ok53, _d53 = A.del_local_image(_ik, "demo/merged", "1.0")
+ok("中-10 合并记录删除时警告连带 tag",
+   _ok53 is True and "连带" in _d53 and "2.0" in _d53, _d53)
+mock_router.FAKE.containers = [c for c in mock_router.FAKE.containers
+                               if c["name"] != "crossy"]
+mock_router.FAKE.images = [i for i in mock_router.FAKE.images
+                           if not i["name"].startswith("demo/")]
+
+# --- 中-11：落地内容核对 ---
+_reset53()
+mock_router.FAKE.configs["dreamacro/clash:3.0.0"] = mock_router.NEW_ID
+mock_router.FAKE.install_id_override = {"dreamacro/clash:3.0.0": mock_router.OLD_ID}
+_j = server.MANAGER.create("update", ["clash"], "3.0.0", auto=False)
+_job = wait_job(_j.id)
+ok("中-11 落地内容与上游不一致时不切换容器",
+   _job["ok"] is False and _clash53()["image"] == "dreamacro/clash:latest"
+   and not mock_router.FAKE.update_calls, _job.get("message"))
+ok("中-11 日志说明落地不一致", "落地" in _log53(_j.id), _log53(_j.id)[-300:])
+ok("中-7 落地不一致不写 digest 基准",
+   server.MANAGER._seen_digest("dreamacro/clash:3.0.0") is None)
+
+_reset53(clash_id=mock_router.OLD_ID)
+mock_router.FAKE.tags["dreamacro/clash"] = ["latest", "2.9.0"]
+mock_router.FAKE.install_id_override = {"dreamacro/clash:2.9.0": mock_router.OLD_ID}
+_j = server.MANAGER.create("update", ["clash"], None, auto=False)
+_job = wait_job(_j.id)
+ok("中-11 搬运落地指纹对不上时停下不切换",
+   _job["ok"] is False and _clash53()["image"] == "dreamacro/clash:latest"
+   and not mock_router.FAKE.update_calls, _job.get("message"))
+
+# --- 中-7：失败路径不写基准 ---
+_reset53(clash_image="dreamacro/clash:2.0.0")
+mock_router.FAKE.images = [i for i in mock_router.FAKE.images
+                           if i["name"] != "dreamacro/clash"]
+mock_router.FAKE.images.append({
+    "name": "dreamacro/clash", "tag": "2.0.0", "id": mock_router.OLD_ID,
+    "install": int(time.time()) - 3600, "created": int(time.time()) - 3600,
+    "size": 1, "namespace": "dreamacro",
+    "containers": [{"name": "clash", "state": "running"}]})
+mock_router.FAKE.configs["dreamacro/clash:2.0.0"] = mock_router.MID_ID
+server.MANAGER._remember_digest("dreamacro/clash:2.0.0", "sentinel53", "test")
+mock_router.FAKE.install_existing_error = True
+try:
+    _j = server.MANAGER.create("update", ["clash"], "2.0.0", auto=False)
+    _job = wait_job(_j.id)
+finally:
+    mock_router.FAKE.install_existing_error = False
+ok("中-7 删记录失败的失败路径不推进 digest 基准",
+   _job["ok"] is False
+   and server.MANAGER._seen_digest("dreamacro/clash:2.0.0") == "sentinel53",
+   server.MANAGER._seen_digest("dreamacro/clash:2.0.0"))
+mock_router.FAKE.configs.pop("dreamacro/clash:2.0.0", None)
+mock_router.FAKE.configs.pop("dreamacro/clash:3.0.0", None)
+
+# --- 中-5：update 前重读 ---
+_reset53()
+mock_router.FAKE.install_mutate = {"clash": {
+    "mounts": "/vol1/1000/clash-new:/root/.config", "id": "freshid53"}}
+_j = server.MANAGER.create("update", ["clash"], "2.9.0", auto=False)
+_job = wait_job(_j.id)
+_upd53 = mock_router.FAKE.update_calls[-1] if mock_router.FAKE.update_calls else {}
+ok("中-5 update 用重读后的新 id 与新挂载",
+   _job["ok"] is True and _upd53.get("id") == "freshid53"
+   and "clash-new" in (_upd53.get("mounts") or ""), _upd53)
+
+# --- 高-2 附带：读操作会话过期重登重试，写操作不重发 ---
+_reset53()
+_ik53 = A.IKuai(dict(server.CFG, router=dict(server.CFG["router"])), A.Ctx())
+_calls53 = {"post": 0, "login": 0}
+
+
+def _post53(path, payload):
+    _calls53["post"] += 1
+    if _calls53["post"] == 1:
+        raise A.IKuaiError("HTTP 401 /Action/call session expired")
+    return {"code": 0, "results": {}}
+
+
+_ik53._post = _post53
+_ik53.login = lambda: _calls53.__setitem__("login", _calls53["login"] + 1)
+try:
+    _resp53 = _ik53.call("docker_container", "show", {"TYPE": "data"})
+except Exception as _e53:    # 旧代码不重试直接抛（反向验证时）
+    _resp53 = {"error": str(_e53)}
+ok("高-2 读操作会话过期重登一次重试成功",
+   _resp53.get("code") == 0 and _calls53 == {"post": 2, "login": 1}, _calls53)
+_calls53 = {"post": 0, "login": 0}
+try:
+    _ik53.call("docker_container", "update", {"name": "clash"})
+    _w53 = False
+except A.IKuaiError:
+    _w53 = True
+ok("高-2 写操作异常不自动重发不重登",
+   _w53 and _calls53 == {"post": 1, "login": 0}, _calls53)
+
+_reset53()
 
 # ---- 收尾：把还在跑的任务等完、把两个 HTTP 服务关掉再退出 ----
 # 否则守护线程会在解释器最终化时被硬杀，容易在退出阶段炸掉（CI 上实测 exit 139，

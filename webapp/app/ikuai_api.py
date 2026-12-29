@@ -237,21 +237,49 @@ class IKuai(object):
         self.ctx.vlog("登录成功，cookies=%s" % [c.name for c in self.jar])
         return resp
 
+    # 会话过期的典型表征。长任务（拉镜像可达十几分钟）期间 sess_key 可能过期，
+    # 之后每个请求都失败 —— 读操作重登一次重试是安全的；写操作结果不确定，
+    # 绝不自动重发（update 可能已经删了旧容器），由上层回读判定（见 jobs）。
+    _SESSION_MARKERS = ("http 401", "http 403", "未登录", "请先登录",
+                        "session", "sess_key", "会话已过期", "登录已过期")
+
+    def _looks_like_session_expired(self, text):
+        t = str(text).lower()
+        return any(m in t for m in self._SESSION_MARKERS)
+
     def call(self, func_name, action, param=None):
         write = is_write(action)
         if write and self.dry_run:
             self.ctx.logger("  ↑ DRY-RUN：已跳过写操作 %s.%s" % (func_name, action), level="warn")
             return {"code": 0, "message": "(dry-run 未执行)", "_dry_run": True}
-        with self._lock:
-            resp = self._post("/Action/call",
-                              {"func_name": func_name, "action": action, "param": param or {}})
-        if not resp:
-            return {"code": 0, "message": "Success (empty response)", "_empty": True}
-        if resp.get("code") not in (0, None):
-            raise IKuaiError("%s.%s 失败：%s %s"
-                             % (func_name, action, resp.get("message"),
-                                mask_secret(str(resp.get("errors", "")))))
-        return resp
+        for attempt in (1, 2):
+            try:
+                with self._lock:
+                    resp = self._post("/Action/call",
+                                      {"func_name": func_name, "action": action,
+                                       "param": param or {}})
+            except IKuaiError as e:
+                if (attempt == 1 and not write
+                        and self._looks_like_session_expired(e)):
+                    self.ctx.logger("会话可能已过期，重新登录后重试读操作 %s.%s"
+                                    % (func_name, action), level="warn")
+                    self.login()
+                    continue
+                raise
+            if not resp:
+                return {"code": 0, "message": "Success (empty response)", "_empty": True}
+            if resp.get("code") not in (0, None):
+                err = IKuaiError("%s.%s 失败：%s %s"
+                                 % (func_name, action, resp.get("message"),
+                                    mask_secret(str(resp.get("errors", "")))))
+                if (attempt == 1 and not write
+                        and self._looks_like_session_expired(err)):
+                    self.ctx.logger("会话可能已过期，重新登录后重试读操作 %s.%s"
+                                    % (func_name, action), level="warn")
+                    self.login()
+                    continue
+                raise err
+            return resp
 
 
 # --------------------------------------------------------------------
@@ -298,6 +326,33 @@ def is_version_tag(tag):
 
 
 
+def _num(value, field, default=0):
+    """inspect 数值字段归一化。
+
+    爱快回的 memory/file_size/cpushares 形态不稳定：可能是 int、数字字符串，
+    也可能带单位（"10m"）。旧代码直接 int()，带单位就抛 ValueError 中断整批；
+    这里统一解析，解析不了就明确报错让该容器失败，而不是猜一个值填进去
+    （猜错 file_size/memory 等于悄悄改了容器配置）。
+    """
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise IKuaiError("inspect 字段 %s 不是数值：%r" % (field, value))
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip().lower()
+    mult = 1
+    for suffix, m in (("g", 1024 ** 3), ("m", 1024 ** 2), ("k", 1024)):
+        if s.endswith(suffix):
+            mult = m
+            s = s[:-1].strip()
+            break
+    try:
+        return int(float(s) * mult)
+    except ValueError:
+        raise IKuaiError("inspect 字段 %s 不是数值：%r" % (field, value))
+
+
 def container_payload(c, insp, tag=None, start=None):
     """用容器现有配置 + 新 tag 拼出 add/update 的 param
 
@@ -336,10 +391,10 @@ def container_payload(c, insp, tag=None, start=None):
         "cmd": c.get("cmd", ""),
         "comment": c.get("comment", ""),
         "auto_start": 1 if str(c.get("auto_start", "0")) in ("1", "true") else 0,
-        "memory": int(i.get("memory") or 0),
-        "file_size": int(i.get("file_size") or 1048576),
-        "file_num": 1,
-        "cpushares": int(i.get("cpushares") or 0),
+        "memory": _num(i.get("memory"), "memory"),
+        "file_size": _num(i.get("file_size"), "file_size", 1048576),
+        "file_num": _num(i.get("file_num"), "file_num", 1),
+        "cpushares": _num(i.get("cpushares"), "cpushares"),
         "enabled": start,
     }, unmapped
 
@@ -496,9 +551,28 @@ def del_local_image(ik, repo, tag):
         for c in (cs or []):
             if isinstance(c, dict) and c.get("name"):
                 busy.append(str(c["name"]))
+    # 交叉验证：记录的 containers 字段已知会滞后（容器刚切走/刚切过来时
+    # 还没刷新），只信它会把「实际正被用」的记录删掉。再查一遍容器清单：
+    # 容器自己声明的 repo:tag 落在这条记录的 tag 集合里，就当它在用。
+    # 合并记录（tag="1.37.3,latest"）删一条等于连带删掉另一个 tag，
+    # 容器声明的是另一个 tag 时同样必须拒绝。
+    try:
+        live = get_containers(ik)
+    except Exception as e:                                   # noqa: BLE001
+        return False, "删镜像前回读容器清单失败（%s），无法确认占用关系，拒绝删除" % e
+    for c in live:
+        if repo_of(c.get("image") or "") != repo:
+            continue
+        declared = split_image(c.get("image") or "")[2]
+        if any(tag_matches(r.get("tag"), declared) for r in rows):
+            busy.append(str(c.get("name") or "?"))
     if busy:
         return False, ("记录仍被容器占用（%s），拒绝删除 —— 先让容器切到别的 tag 再来"
                        % "、".join(sorted(set(busy))))
+    # 合并记录警告：删这条会把同记录的其他 tag 一起删掉（回滚点可能就此消失）
+    extra_tags = sorted({t.strip() for r in rows
+                         for t in str(r.get("tag") or "").split(",")
+                         if t.strip() and t.strip() != tag})
     ids = [str(r.get("id") or "") for r in rows if r.get("id")]
     shapes = [{"name": repo, "tag": tag}]
     for i in ids:
@@ -510,7 +584,11 @@ def del_local_image(ik, repo, tag):
         except Exception as e:                                   # noqa: BLE001
             last = str(e)
         if not matched():
-            return True, "已删除（参数 %s）" % json.dumps(shape, ensure_ascii=False)
+            detail = "已删除（参数 %s）" % json.dumps(shape, ensure_ascii=False)
+            if extra_tags:
+                detail += ("；注意这条是合并记录，连带删掉了同记录的 tag：%s"
+                           % "、".join(extra_tags))
+            return True, detail
     left = len(matched())
     return False, ("爱快回了 Success 但记录仍在（%d 条，试过 %d 种参数，末次返回 %s）"
                    % (left, len(shapes), last[:160]))
@@ -576,12 +654,17 @@ def get_container_logs(ik, cid, limit=30, span=3600):
 
 
 def get_inspect(ik, cid):
-    try:
-        res = ik.call("docker_container", "show", {"TYPE": "inspect", "id": cid})
-        lst = (res.get("results") or {}).get("inspect") or []
-        return lst[0] if lst else {}
-    except IKuaiError:
-        return {}
+    """读容器 inspect。失败必须抛错，不能静默降级成 {}。
+
+    旧实现吞掉异常返回空 dict，container_payload 据此把 memory/cpushares
+    归零、file_size 回默认 —— 等于拿一份残缺配置去重建容器，悄悄改掉
+    用户的资源限制。inspect 拿不到时该容器更新应直接失败、保持原状。
+    """
+    res = ik.call("docker_container", "show", {"TYPE": "inspect", "id": cid})
+    lst = (res.get("results") or {}).get("inspect") or []
+    if not lst:
+        raise IKuaiError("inspect 返回为空（容器 id=%s），无法确认现有配置" % cid)
+    return lst[0]
 
 
 def get_server(ik):
