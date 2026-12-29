@@ -20,7 +20,7 @@ on:
 
 # 读代码 + 推包（推 ghcr.io 用 GITHUB_TOKEN，不需要额外配 secret）
 permissions:
-  contents: read
+  contents: write  # 自动打版本 tag 需要写权限
   packages: write
 
 env:
@@ -65,7 +65,7 @@ jobs:
       - name: 前端回归 · 自动刷新（DOM 桩跑真 app.js，24 项）
         run: node _test/test_frontend.js
 
-      - name: 前端回归 · 交互与状态呈现（DOM 桩跑真 app.js，56 项）
+      - name: 前端回归 · 交互与状态呈现（DOM 桩跑真 app.js，78 项）
         run: node _test/test_frontend_ux.js
 
   # ------------------------------------------------------------
@@ -80,6 +80,7 @@ jobs:
     outputs:
       # 给冒烟测试用的确定性标签（metadata-action 的 type=sha,format=short 产物）
       smoke_ref: ${{ steps.shortsha.outputs.ref }}
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: 拉取代码
         uses: actions/checkout@v7
@@ -94,6 +95,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # 版本号以代码里 server.py 的 VERSION 为准（推 main 即自动出版本镜像+tag，不用手动打 tag）
+      - name: 读取版本号
+        id: ver
+        run: |
+          V=$(grep -oE 'VERSION = "[0-9]+\.[0-9]+\.[0-9]+"' webapp/app/server.py | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+          test -n "$V"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "版本号：$V"
+
       - name: 生成镜像标签
         id: meta
         uses: docker/metadata-action@v6
@@ -101,6 +111,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.ver.outputs.version }},enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short
@@ -119,10 +130,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # 打 tag 时注入 git tag 当版本号；分支构建标记为 dev。
+          # 注入 server.py 的 VERSION 当版本号。
           # 镜像上还会带 org.opencontainers.image.revision = 完整 commit sha。
           build-args: |
-            APP_VERSION=${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+            APP_VERSION=${{ steps.ver.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -139,6 +150,7 @@ jobs:
             echo "- 短 sha：\`${{ steps.shortsha.outputs.ref }}\`"
             echo "- base：\`python:3.13-alpine\`（Dockerfile 默认，CI 走官方源）"
           } >> "$GITHUB_STEP_SUMMARY"
+
 
   # ------------------------------------------------------------
   # 3. 冒烟测试：把刚推上去的镜像真跑起来
@@ -164,7 +176,7 @@ jobs:
           echo "被测镜像：$IMG"
           docker pull "$IMG"
           # 爱快地址故意指向一个连不通的端口：验证「爱快不可达时服务照样起得来」。
-          # 不设 AUTH_USER = 关闭网页认证，方便直接探活。
+          # AUTH_USER / AUTH_PASS 都不设 = 关闭网页认证，方便直接探活。
           docker run -d --name smoke -p 18088:8088 \
             -e IKUAI_URL=http://127.0.0.1:1 \
             -e IKUAI_USER=ci -e IKUAI_PASS=ci-only \
@@ -303,3 +315,29 @@ jobs:
         run: |
           docker logs smoke 2>&1 | tail -60 || true
           docker logs smoke-auth 2>&1 | tail -60 || true
+
+  # ------------------------------------------------------------
+  # 4. 自动打版本 tag（冒烟全绿后；推 main 才打，已存在则跳过）
+  #    GITHUB_TOKEN 打的 tag 不会再触发 workflow（防递归），
+  #    版本镜像已在本轮 build 里产出，不需要二次触发。
+  # ------------------------------------------------------------
+  tag:
+    name: 发布 · 自动打版本 tag
+    needs: [build, smoke]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 打 tag
+        run: |
+          TAG="v${{ needs.build.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG 已存在，跳过"
+          else
+            git tag "$TAG"
+            git push origin "$TAG"
+            echo "已创建 tag $TAG"
+          fi
