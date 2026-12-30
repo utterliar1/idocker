@@ -72,10 +72,45 @@ YAML
 docker compose up -d
 ```
 
-然后浏览器打开 `http://<NAS 地址>:3001` 登录。建议把镜像固定到版本号
-（如 `ghcr.io/utterliar1/idocker:1.6.7`），升级时改 tag 再 `docker compose pull && docker compose up -d`，
-回滚改回上一版 tag 即可。完整说明（环境变量、通知、定时任务、演练模式、已知边界）
-见 [`webapp/README.md`](webapp/README.md)。
+然后浏览器打开 `http://<NAS 地址>:3001` 登录。完整说明（环境变量、通知、定时任务、
+演练模式、已知边界）见 [`webapp/README.md`](webapp/README.md)。
+
+## 部署与升级
+
+发布走 GitHub/GHCR：推 `main` 后 CI 跑三套回归、构建推
+`ghcr.io/utterliar1/idocker`（`latest` + `sha-<commit>` + 版本号，如 `:1.6.7`），
+冒烟通过后自动打 `v<版本号>` tag。NAS 上不构建、不传源码，只拉镜像。
+
+建议把 compose 的 `image` 固定到版本号（如 `ghcr.io/utterliar1/idocker:1.6.7`），
+不要长期用 `latest`，这样升级和回滚都是改一行 tag。升级步骤：
+
+```bash
+cd /vol1/1000/docker/idocker
+
+# 1. 先备份 compose 与 data/（data 里是设置、定时任务、豁免名单、历史与审计）
+cp docker-compose.yml docker-compose.yml.bak
+tar czf idocker-data-backup.tgz data
+
+# 2. 把 compose 里的 image tag 改成新版本号，然后拉取并重建容器
+#    image: ghcr.io/utterliar1/idocker:<新版本号>
+docker compose pull
+docker compose up -d
+
+# 3. 验证：容器 healthy、health 返回新版本号、页面能登录
+docker compose ps
+curl -s http://127.0.0.1:3001/api/health   # 开了认证时未登录返回 401 也说明服务活着
+docker compose logs --tail 40
+```
+
+注意：
+
+- **不要覆盖或清空 `data/`**，升级只换镜像；`volumes` 保持宿主机绝对路径不变。
+- 改 tag 时只动 `image` 一行，内联环境变量（`AUTH_*` / `IKUAI_*`）、端口、网络都保留；
+  compose 里有明文密码，文件权限保持 600。
+- 回滚就是把 `image` tag 改回上一版本号，再 `docker compose pull && docker compose up -d`；
+  数据格式向后兼容时不用动 `data/`，真要恢复就停容器后用上面的备份包还原。
+- 旧的一键同步部署脚本 `deploy_webapp.py` 已删除：它会覆盖远端 compose 且无备份，
+  与现在的 GHCR 路线重复。
 
 ## 能做什么
 
@@ -104,7 +139,6 @@ docker compose up -d
 | `mine_ikuai_api.py` | 接口挖掘工具，固件升级后用来重新提取接口 |
 | `capture-ikuai-api.js` | 浏览器抓包脚本（记录前脱敏，导出文件已 gitignore，仍按敏感文件处理） |
 | `_test/` | 本地回归测试（假爱快 + DOM 桩，零依赖，CI 跑 `test_webapp.py` / `test_frontend*.js`）；其余 `probe_*` / `do_update.py` 等是真机脚本，默认只打印将做什么、加 `--go` 才执行 |
-| `deploy_webapp.py` | 一键把 `webapp/` 同步到飞牛并重建容器 |
 | `docs/` | 专题记录（如固定 IP 容器的 IPAM 孤儿端点问题） |
 | `.github/workflows/ci.yml` | CI：验证 → 构建推 ghcr.io（latest + sha + 版本号）→ 冒烟测试 → 自动打版本 tag |
 

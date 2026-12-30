@@ -95,7 +95,10 @@ docker compose logs -f              # 看到启动横幅即成功
 
 浏览器打开 `http://飞牛IP:3001`，用 `AUTH_USER` / `AUTH_PASS` 登录。
 
-标签：`latest`（main 每次推送）、`sha-xxxxxxx`（钉住 commit）、`1.6.0` / `1.6`（推 `v*` tag 时）。
+标签：`latest`（main 每次推送）、`sha-xxxxxxx`（钉住 commit）、版本号如 `1.6.7`
+（CI 从 `server.py` 的 `VERSION` 读取，推 main 即产出并自动打 `v1.6.7` tag）。
+生产建议固定版本号 tag，升级/回滚只改 compose 的 `image` 一行，步骤见仓库根
+[`README.md`](../README.md) 的「部署与升级」。
 拉不动 ghcr.io 就给镜像名加加速前缀，例如 `docker.1ms.run/ghcr.io/utterliar1/idocker:latest`。
 
 ---
@@ -280,28 +283,28 @@ http://飞牛IP:3001/?autocheck=0                         关掉「打开页面�
 零依赖：Python 标准库 + 原生 JS，没有 pip 包、没有前端构建。
 
 ```bash
-python _test/test_webapp.py          # 后端 356 项：假爱快 + 真 server，端到端断言
+python _test/test_webapp.py          # 后端 402 项：假爱快 + 真 server，端到端断言
 node _test/test_frontend.js          # 前端 24 项：自动刷新时序（DOM 桩跑真 app.js）
-node _test/test_frontend_ux.js       # 前端 63 项：概览条 / 确认框 / 自动检测 / 轻提示
+node _test/test_frontend_ux.js       # 前端 78 项：概览条 / 确认框 / 自动检测 / 轻提示
 ```
 
 前端那套约 30 秒 —— 用 `?autorefresh=5` 把间隔压到 5 秒，真实等待定时器触发，不是假装睡眠。
 
-CI（`.github/workflows/ci.yml`）三关串行：
+CI（`.github/workflows/ci.yml`）四关串行：
 
 ```
-① test    后端 356 + 前端 24 + 63，挂了就不产出镜像
-② build   构建并推 ghcr.io（PR 只构建；main 推 latest + sha-xxxxxxx；v* tag 推语义版本）
+① test    后端 402 + 前端 24 + 78，挂了就不产出镜像
+② build   构建并推 ghcr.io（PR 只构建；main 推 latest + sha-xxxxxxx + 版本号）
 ③ smoke   真拉起来跑：/api/health、首页与静态资源、关键控件与深色样式、
           容器自带 healthcheck、非 root 运行，再起一个开了认证的实例验证登录页与会话 cookie
+④ tag     冒烟全绿后自动打 v<版本号> tag（已存在则跳过）
 ```
 
-发版本就是打 tag：
-
-```bash
-git tag v1.6.0 && git push origin v1.6.0
-# → ghcr.io/utterliar1/idocker:1.6.0 / :1.6 / :latest / :sha-xxxxxxx
-```
+发版本不用手动打 tag：改 `webapp/app/server.py` 的 `VERSION`（与
+`webapp/docker-compose.yml` 的镜像 tag 对齐）后推 `main`，CI 自动产出
+`ghcr.io/utterliar1/idocker:<版本号>` 并打好 `v<版本号>` tag。NAS 升级只改
+compose 的 `image` tag 后 `docker compose pull && docker compose up -d`，
+完整步骤与回滚见仓库根 [`README.md`](../README.md) 的「部署与升级」。
 
 ---
 
@@ -336,7 +339,7 @@ webapp/
 | `docs/ipam-endpoint-ghost.md` | 固定 IP 容器重启后 `Address already in use` 的成因、证据与处置（IPAM 孤儿端点） |
 | `API_REFERENCE.md` | 爱快 4.0 Docker 接口完整参考（实测） |
 | `mine_ikuai_api.py` | 接口挖掘工具，固件升级后用来重新提取接口 |
-| `fnos_ssh.py` / `deploy_webapp.py` | 免交互 SSH / 一键同步部署 |
+| `fnos_ssh.py` | 免交互 SSH 运维工具（通用，不属于应用本身） |
 | `AGENTS.md` | 改代码前要守的约定与坑 |
 
 ---
