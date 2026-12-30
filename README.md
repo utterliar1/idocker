@@ -3,14 +3,18 @@
 [![ci](https://github.com/utterliar1/idocker/actions/workflows/ci.yml/badge.svg)](https://github.com/utterliar1/idocker/actions/workflows/ci.yml)
 [![ghcr](https://img.shields.io/badge/ghcr.io-utterliar1%2Fidocker-blue)](https://github.com/utterliar1/idocker/pkgs/container/idocker)
 
+带可视化界面的 Web 管理台，跑在 NAS 的 Docker 里，管**爱快（iKuai）4.0 路由器**上的
+Docker：容器、镜像、网络、Compose、服务设置、定时任务、操作审计，全在一个界面里。
+
 直接调用爱快自己的 `POST /Action/call` 接口完成容器更新：**不依赖任何漏洞、不需要 SSH、
 不需要提权 root、也不会脱离爱快的编排层**（爱快后台里看到的配置始终一致）。
 
-接口细节全部记录在 [`API_REFERENCE.md`](API_REFERENCE.md)。
+镜像已自动构建发布在 `ghcr.io/utterliar1/idocker`，一段 compose 就能在 NAS 上跑起来，
+部署与使用细节见 [`webapp/README.md`](webapp/README.md)。接口细节全部记录在
+[`API_REFERENCE.md`](API_REFERENCE.md)。
 
-> **懒得看代码？** 带可视化界面的 Web 版镜像已自动构建发布在
-> `ghcr.io/utterliar1/idocker`，一段 compose 就能在 NAS 上跑起来，
-> 见 [`webapp/README.md`](webapp/README.md)。
+> 早期版本还有一个等价的命令行工具（`ikuai_docker_updater.py`），已删除：它与 Web 版
+> 两套实现逐渐分叉，而它挂计划任务定时检测/更新的用途，Web 版自带的定时任务已经覆盖。
 
 ---
 
@@ -32,163 +36,97 @@
 拉取新版本镜像 ─┘
 ```
 
----
-
-> 只要图形界面：直接用 `webapp/`（ghcr.io 现成镜像，一条 compose 起容器），
-> 容器、镜像、网络、编排、定时任务、审计都能在网页上管，见 [`webapp/README.md`](webapp/README.md)。
-
-## 目录
-
-| 文件 | 作用 |
-|---|---|
-| `ikuai_docker_updater.py` | 主程序，纯标准库无需安装依赖 |
-| `API_REFERENCE.md` | 爱快 4.0 Docker 接口完整参考（实测） |
-| `mine_ikuai_api.py` | 接口挖掘工具，固件升级后用来重新提取接口 |
-| `capture-ikuai-api.js` | 浏览器抓包脚本（记录前脱敏，导出文件已 gitignore，仍按敏感文件处理） |
-| `config.example.json` | 可选配置（默认直接读 `.env`，不需要它） |
-| `state.json` | 自动生成，记录上次检测到的上游 digest（已 gitignore） |
-| `webapp/` | **Web 管理台**（容器 / 镜像 / 网络 / 编排 / 定时任务 / 审计 + 六步更新流程），Docker / 飞牛部署用，见 `webapp/README.md` |
-| `_test/` | 本地回归测试（假爱快 + DOM 桩，零依赖，CI 跑 `test_webapp.py` / `test_frontend*.js`）；其余 `probe_*` / `do_update.py` 等是真机脚本，默认只打印将做什么、加 `--go` 才执行 |
-| `deploy_webapp.py` | 一键把 `webapp/` 同步到飞牛并重建容器 |
-| `.github/workflows/ci.yml` | CI：验证 → 构建推 ghcr.io → 冒烟测试 |
+更新前先比对上游镜像的内容指纹确认有新版；更新流程六步可视化、实时日志；
+`docker_container.update` 抛异常时会回读定性，容器消失则按更新前快照重建并验证
+running + tag，单个容器失败不中断整批。
 
 ---
 
 ## 快速开始
 
-凭据放在上层的 `.env` 里就行，脚本会自己读：
-
-```ini
-ikuai_url=192.168.123.1
-ikuai_id=wlup
-ikuai_pw=你的密码
-```
-
-先看一眼现状（这三条都是只读的，随便跑）：
-
 ```bash
-python ikuai_docker_updater.py list      # 容器列表
-python ikuai_docker_updater.py server    # Docker 服务设置 + 镜像加速源
-python ikuai_docker_updater.py images    # 本地镜像（含拉取时间）
+mkdir -p /vol1/1000/docker/idocker/data && cd /vol1/1000/docker/idocker
+
+cat > docker-compose.yml <<'YAML'
+services:
+  idocker:
+    image: ghcr.io/utterliar1/idocker:latest
+    container_name: idocker
+    restart: unless-stopped
+    ports:
+      - "3001:8088"                 # 左边是对外端口
+    environment:
+      IKUAI_URL: "192.168.123.1"    # 爱快后台地址，只写 IP 也行
+      IKUAI_USER: "admin"
+      IKUAI_PASS: "你的爱快密码"
+      AUTH_USER: "admin"            # 网页登录账号（与 AUTH_PASS 必须成对设置）
+      AUTH_PASS: "你的网页访问密码"  # 必须改成自己设的强密码；照抄占位符会被拒绝登录
+      PULL_TIMEOUT: "1800"          # 等镜像下载的最长秒数，大镜像给足
+      TZ: "Asia/Shanghai"
+    volumes:
+      # 写宿主机绝对路径。用 ./data 时，Docker 是按「执行 compose 的那台机器」解析的，
+      # 在别的机器/容器里跑 compose 会挂进一个新建的空目录 —— 历史和定时任务就没了。
+      - /vol1/1000/docker/idocker/data:/data
+YAML
+
+docker compose up -d
 ```
 
----
+然后浏览器打开 `http://<NAS 地址>:3001` 登录。建议把镜像固定到版本号
+（如 `ghcr.io/utterliar1/idocker:1.6.7`），升级时改 tag 再 `docker compose pull && docker compose up -d`，
+回滚改回上一版 tag 即可。完整说明（环境变量、通知、定时任务、演练模式、已知边界）
+见 [`webapp/README.md`](webapp/README.md)。
 
-## 命令
+## 能做什么
 
-| 命令 | 说明 | 读写 |
-|---|---|---|
-| `list` | 列出容器：名称 / 镜像 / 网卡 / IP / 状态 | 读 |
-| `images` | 列出本地镜像：tag / 大小 / 拉取时间 / 被几个容器使用 | 读 |
-| `tags <镜像>` | 查某个镜像有哪些可用版本，如 `tags gdy666/lucky` | 读 |
-| `server` | Docker 版本、容器/镜像统计、服务设置、镜像加速源 | 读 |
-| `check` | 比对上游镜像 digest，标出哪些容器有新版本 | 读 |
-| `update <名称...>` | 拉新镜像 + 更新容器 | **写** |
-| `raw '<json>'` | 任意调用，排查用 | 看情况 |
-
-通用参数：`-n/--dry-run` 只打印请求不执行（读操作照常）、`-y/--yes` 跳过确认、`-v` 详细输出。
-
-`update` 额外参数：
-
-| 参数 | 说明 |
+| 页面 | 内容 |
 |---|---|
-| `--tag <t>` | 指定目标版本，默认沿用容器当前的 tag |
-| `--wait <秒>` | 等待镜像下载完成的秒数，默认 180 |
-| `--force` | 下载未确认完成也继续更新容器（不建议） |
-| `--no-notify` | 本次不发通知 |
+| **概览** | 容器数、镜像数、可更新数、Docker 磁盘占用；资源占用 TOP；最近任务与最近操作 |
+| **容器** | 列表（镜像 / 状态 / CPU / 内存 / 上游版本）；搜索与筛选；启动、停止、重启、日志、详情、选版本、更新、删除；新建容器；每行可关「自动检测」（检测豁免名单） |
+| **镜像** | 本地镜像（大小、拉取时间、被哪些容器使用）；在线搜索并拉取；被占用的镜像拒绝删除 |
+| **网络** | 子网、网关、成员容器；新建网络；还有容器在用就不能删 |
+| **编排** | Compose 项目列表与日志；启动、停止、重启、清理；新建项目 |
+| **定时任务** | 每 N 分钟或每天定点；只检测 / 检测到新版就更新；可指定目标容器 |
+| **执行历史** | 最近 60 次执行：成功失败、每步耗时、完整日志，可一键复制 |
+| **操作审计** | 所有手动管理动作留痕（含失败），`env`、密码类字段自动打码 |
+
+顶栏有「演练」开关：打开后检测/更新只打印将要发出的请求，不对路由器做任何修改，
+第一次使用建议先演练一遍核对请求体。
 
 ---
 
-## 典型用法
+## 目录
 
-### 1. 先检测，不改任何东西
-
-```bash
-python ikuai_docker_updater.py check
-```
-
-```
-容器           镜像                             上游状态     本地拉取于     上游digest
---------------------------------------------------------------------------------
-vaultwarden  vaultwarden/server:1.37.3      已是最新     09-23 23:00   sha256:1587c45feaa4
-flatnas      qdnas/flatnas:latest           已是最新     06-15 20:02   sha256:3006810eee8b
-lucky        gdy666/lucky:latest            ⬆ 有新版本   未安装        sha256:94bef557d1a8
-```
-
-### 2. 先演练，确认要发出的请求
-
-```bash
-python ikuai_docker_updater.py --dry-run -v update lucky
-```
-
-会打印完整的 `docker_container.update` 请求体，逐字段核对挂载、IP、命令有没有跑偏。
-
-### 3. 正式更新
-
-```bash
-python ikuai_docker_updater.py update lucky            # 单个
-python ikuai_docker_updater.py update lucky flatnas    # 多个
-python ikuai_docker_updater.py -y update lucky         # 跳过确认，适合脚本
-```
-
-### 4. 锁定版本升级（比如 lucky 2.20.2 → 2.27.2）
-
-```bash
-python ikuai_docker_updater.py tags gdy666/lucky          # 先看有哪些版本
-python ikuai_docker_updater.py update lucky --tag 2.27.2
-```
-
----
-
-## 挂定时任务
-
-### Windows 计划任务
-
-```bat
-schtasks /create /tn "iKuai容器自动更新" /sc daily /st 04:00 ^
-  /tr "C:\Path\python.exe D:\Documents\Codex\GitHub\idocker\ikuai_docker_updater.py -y update lucky flatnas"
-```
-
-### Linux / NAS crontab
-
-```cron
-# 每天中午只检测并发通知
-0 12 * * * cd /volume1/idocker && /usr/bin/python3 ikuai_docker_updater.py check >> check.log 2>&1
-
-# 每天凌晨 4 点自动更新指定容器
-0 4 * * * cd /volume1/idocker && /usr/bin/python3 ikuai_docker_updater.py -y update lucky flatnas >> update.log 2>&1
-```
-
-### 通知
-
-在 `.env` 同级放 `config.json`（参考 `config.example.json`）填：
-
-```json
-"notify_webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx"
-```
-
-企业微信机器人、Server酱直接用；钉钉的 body 结构不同，改 `notify_body` 即可。
+| 文件 | 作用 |
+|---|---|
+| `webapp/` | **Web 管理台**（容器 / 镜像 / 网络 / 编排 / 定时任务 / 审计 + 六步更新流程），Docker / 飞牛部署用，见 `webapp/README.md` |
+| `API_REFERENCE.md` | 爱快 4.0 Docker 接口完整参考（实测） |
+| `mine_ikuai_api.py` | 接口挖掘工具，固件升级后用来重新提取接口 |
+| `capture-ikuai-api.js` | 浏览器抓包脚本（记录前脱敏，导出文件已 gitignore，仍按敏感文件处理） |
+| `_test/` | 本地回归测试（假爱快 + DOM 桩，零依赖，CI 跑 `test_webapp.py` / `test_frontend*.js`）；其余 `probe_*` / `do_update.py` 等是真机脚本，默认只打印将做什么、加 `--go` 才执行 |
+| `deploy_webapp.py` | 一键把 `webapp/` 同步到飞牛并重建容器 |
+| `docs/` | 专题记录（如固定 IP 容器的 IPAM 孤儿端点问题） |
+| `.github/workflows/ci.yml` | CI：验证 → 构建推 ghcr.io（latest + sha + 版本号）→ 冒烟测试 → 自动打版本 tag |
 
 ---
 
 ## 首次使用建议
 
-`docker_container.update` 会**重启容器**，所以第一次请这样验证：
+更新会**重启容器**，所以第一次请这样验证：
 
 1. 挑一个**不关键、能接受短暂中断**的容器
-2. `--dry-run -v` 看请求体，重点核对：挂载路径、环境变量、启动命令、IP、自启
-3. 真正跑一次，然后到爱快后台核对容器配置有没有变化
+2. 打开顶栏「演练」开关跑一次更新，核对日志里的请求体：挂载路径、环境变量、启动命令、IP、自启
+3. 关掉演练真正跑一次，然后到爱快后台核对容器配置有没有变化
 4. 确认没问题，再放开给其他容器和定时任务
 
 ---
 
 ## 常见问题
 
-**Q：`update` 报「未在 180s 内确认下载完成」**
+**Q：更新报「未在超时内确认下载完成」**
 
-镜像还在后台拉（大镜像走国内加速源也可能很慢）。加 `--wait 600` 再试，或者先手动在爱快
-后台把镜像拉好，然后 `update --force` 直接做容器更新。**不要盲目加 `--force`**，
-否则容器可能被旧镜像重建。
+镜像还在后台拉（大镜像走国内加速源也可能很慢）。把 `PULL_TIMEOUT` 调大再试，
+或者先在爱快后台手动把镜像拉好再更新。
 
 **Q：端口映射那一栏是空的**
 
@@ -196,18 +134,18 @@ schtasks /create /tn "iKuai容器自动更新" /sc daily /st 04:00 ^
 （`192.168.3.0/24`，网关是路由器 LAN 地址）是**路由直连**的，本来就访问 `容器IP:端口`，
 不需要映射。如果你确实做过端口映射，更新前请在爱快后台截图记下来。
 
-**Q：`check` 一直是「首次记录」**
+**Q：检测一直是「首次记录」**
 
-`state.json` 是刚建的，第一次跑只记录基线，第二次开始才能判断"有没有新版本"。
+`state.json` 是刚建的，第一次只记录基线，第二次开始才能判断"有没有新版本"。
 
 **Q：某个镜像一直「查询失败」**
 
-单个 Docker 加速源常对部分镜像返回 403。编辑 `config.json` 的 `registries` 调换顺序或增删。
-你路由器上现在配置的三个加速源是：`docker.1ms.run`、`docker.m.daocloud.io`、`docker.xuanyuan.me`。
+单个 Docker 加速源常对部分镜像返回 403。工具会自动把坏源挪到回退链末尾冷却，
+也可以在爱快后台的镜像加速源设置里调整顺序或增删。
 
 **Q：容器更新后标签/配置不对**
 
-`update` 用的是"读现有配置 → 原样回填"的策略，理论上不会改配置。真出问题就到爱快后台
+更新用的是"读现有配置 → 原样回填"的策略，理论上不会改配置。真出问题就到爱快后台
 手工改回来（挂载目录里的数据一直都在，不会丢）。
 
 **Q：爱快固件升级后接口变了怎么办**
@@ -217,19 +155,20 @@ python mine_ikuai_api.py -k docker
 ```
 
 它会登录爱快、拉下全部前端 JS 分片、把 `/Action/call` 的调用点连同上下文导到 `_mine/`，
-直接就能读出新的 `func_name` / `action` / `param`。把结果贴给我，我来更新工具。
+直接就能读出新的 `func_name` / `action` / `param`。
 
 ---
 
 ## 风险与边界
 
-- **`update` 会重启容器**，有短暂服务中断，建议放低峰期。
+- **更新会重启容器**，有短暂服务中断，建议放低峰期（定时任务可设定点执行）。
 - **`add` / `update` 是异步的**：成功时爱快返回**空响应体**，不是 JSON。所以工具靠
   "之后重新查容器列表"来确认结果，而不是靠返回值。
 - **API 是未公开接口**。3.7 → 4.0 之间改过一次（`func_name` 从 `docker` 拆成了
-  `docker_container` / `docker_image` / `docker_server` 等）。固件升级后先跑 `--dry-run`。
-- **凭据**：密码在 `.env` 里明文，脚本默认只读它、不外传，日志里的 `passwd` / `pass`
-  已自动打码。别把 `.env` 提交到 Git。
+  `docker_container` / `docker_image` / `docker_server` 等）。固件升级后先开演练模式跑一遍。
+- **凭据**：爱快密码和网页密码在 compose 环境变量里明文，compose 文件请收紧权限（600），
+  不要提交到 Git；审计日志里的密码类字段会自动打码。经反向代理暴露到公网时，
+  务必用强 `AUTH_PASS` 并确认代理走 HTTPS。
 
 ---
 

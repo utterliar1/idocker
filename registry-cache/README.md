@@ -64,13 +64,8 @@ curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" \
 
 在爱快后台 **Docker → 服务设置 → 镜像加速源**，把
 `http://192.168.123.109:5000` **追加到列表最后**（保留原有三个源兜底），保存。
-然后在爱快上拉一个小镜像试（用本仓库的命令行工具即可）：
-
-```bash
-python ikuai_docker_updater.py update --container <某个小容器> --dry-run   # 先干跑
-```
-
-或用爱快后台的「镜像」页面手动下载 `hello-world` 观察。
+然后在爱快上拉一个小镜像试：用 idocker 网页的演练模式对某个小容器跑一次更新
+（只打印请求、不真改），或用爱快后台的「镜像」页面手动下载 `hello-world` 观察。
 
 - ✅ 成功 → 说明爱快接受 http 内网 mirror，方案全线打通
 - ❌ 失败（多半报 `http: server gave HTTP response to HTTPS client`）→ 爱快不接受

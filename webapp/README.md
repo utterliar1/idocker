@@ -333,7 +333,6 @@ webapp/
 
 | 文件 | 作用 |
 |---|---|
-| `ikuai_docker_updater.py` | 等价的命令行版（`list` / `check` / `update` / `tags` / `server`） |
 | `docs/ipam-endpoint-ghost.md` | 固定 IP 容器重启后 `Address already in use` 的成因、证据与处置（IPAM 孤儿端点） |
 | `API_REFERENCE.md` | 爱快 4.0 Docker 接口完整参考（实测） |
 | `mine_ikuai_api.py` | 接口挖掘工具，固件升级后用来重新提取接口 |

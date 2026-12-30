@@ -1,6 +1,6 @@
 # Project Guidance
 
-This repository manages Docker containers on iKuai 4.0 routers. The command-line updater and the webapp/ application are separate supported interfaces; the Web application is the primary daily-use interface. Read webapp/README.md for Web deployment details and API_REFERENCE.md before changing iKuai API calls.
+This repository manages Docker containers on iKuai 4.0 routers. The webapp/ application is the only supported interface (the former command-line updater was removed; scheduled checks/updates live in the webapp's own scheduler). Read webapp/README.md for Web deployment details and API_REFERENCE.md before changing iKuai API calls.
 
 ## Local Environment
 

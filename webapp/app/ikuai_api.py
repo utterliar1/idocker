@@ -3,7 +3,7 @@
 """
 爱快（iKuai）4.0 Docker API 客户端 —— 自包含、零第三方依赖。
 
-从 ikuai_docker_updater.py 抽出，改动点：
+设计要点：
   · 配置改为从环境变量读取（Docker 友好），也支持 /data/config.json 覆盖
   · 日志改为可注入回调，便于把过程实时推送到 Web 前端
   · 所有网络动作都通过 Callback 报告进度，方便做可视化流程
