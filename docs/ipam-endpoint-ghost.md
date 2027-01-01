@@ -112,6 +112,6 @@
 
 ---
 
-> 相关脚本：只读探针在 `_test/`（如 `probe_docker_status.py`、`probe_task_queue.py`），随仓库提供，
+> 相关脚本：只读探针在 `tools/probes/`（如 `probe_docker_status.py`、`probe_task_queue.py`），随仓库提供，
 > 排查时可先用它们确认「网络成员数 vs 实际容器数」和「下载任务是否卡死」。
 > 重建脚本（抓快照 → 删容器 → 重建网络 → 回填）含具体部署参数，按惯例不入库，请按本文步骤自行实现。

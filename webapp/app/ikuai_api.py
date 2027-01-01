@@ -8,7 +8,7 @@
   · 日志改为可注入回调，便于把过程实时推送到 Web 前端
   · 所有网络动作都通过 Callback 报告进度，方便做可视化流程
 
-接口细节见同目录 ../../API_REFERENCE.md
+接口细节见 ../../docs/API_REFERENCE.md
 """
 
 import base64

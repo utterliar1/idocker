@@ -21,9 +21,9 @@ webapp/data/
 *.log
 
 # ---------- 逆向抓取的爱快前端产物 ----------
-# _mine/ 是用 capture-ikuai-api.js 从爱快管理后台抓下来的打包 chunk
+# _mine/ 是用 tools/capture-ikuai-api.js 从爱快管理后台抓下来的打包 chunk
 # （约 8 MB / 211 个文件），只用来挖 docker_* 接口。它不是本项目的代码，
-# 也不含任何原创内容，因此不入库；挖出来的结论已整理进 API_REFERENCE.md。
+# 也不含任何原创内容，因此不入库；挖出来的结论已整理进 docs/API_REFERENCE.md。
 _mine/
 
 # ---------- Python ----------
@@ -43,11 +43,11 @@ venv/
 Thumbs.db
 
 # ---------- 本地临时排查 ----------
-_test/lucky_backup_*.json
+tools/probes/lucky_backup_*.json
 scratch/
 _tmp_*.py
 _tmp_*.json
 
 # 写死家宽 IPv6 / 域名的本机脚本（idocker 是公开仓库，刻意不入库）
-_test/acl_open_lucky_v6.py
-_test/verify_lucky_web.py
+tools/probes/acl_open_lucky_v6.py
+tools/probes/verify_lucky_web.py

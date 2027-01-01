@@ -1,21 +1,21 @@
 # Project Guidance
 
-This repository manages Docker containers on iKuai 4.0 routers. The webapp/ application is the only supported interface (the former command-line updater was removed; scheduled checks/updates live in the webapp's own scheduler). Read webapp/README.md for Web deployment details and API_REFERENCE.md before changing iKuai API calls.
+This repository manages Docker containers on iKuai 4.0 routers. The webapp/ application is the only supported interface (the former command-line updater was removed; scheduled checks/updates live in the webapp's own scheduler). Read README.md for deployment/usage and docs/API_REFERENCE.md before changing iKuai API calls.
 
 ## Local Environment
 
 - Keep credentials in the ignored local .env file. Never print or commit passwords, tokens, or authenticated API payloads. Let scripts read credentials from their configured files.
 - .env, state.json, _mine/, caches, and generated backup files are local-only. Do not add them to Git. _mine/ contains captured iKuai frontend bundles and can be regenerated when needed.
-- Prefer available Python 3.13 and Node.js runtimes for the zero-dependency regression suites. fnos_ssh.py (a generic NAS SSH helper, not part of the app) requires a Python environment with Paramiko.
+- Prefer available Python 3.13 and Node.js runtimes for the zero-dependency regression suites. tools/fnos_ssh.py (a generic NAS SSH helper, not part of the app) requires a Python environment with Paramiko.
 
 ## Regression Tests
 
 Run all three suites after code changes:
 
 ```powershell
-python _test/test_webapp.py
-node _test/test_frontend.js
-node _test/test_frontend_ux.js
+python tests/test_webapp.py
+node tests/test_frontend.js
+node tests/test_frontend_ux.js
 ```
 
 The frontend timing suite must run with ?autocheck=0 in its test setup. Tests that start background threads or HTTP servers must join/stop them during teardown. For behavioral fixes, add coverage that exercises the affected production path and check that reverting the fix makes the test fail.
