@@ -202,7 +202,7 @@ python mine_ikuai_api.py -k docker
   `docker_container` / `docker_image` / `docker_server` 等）。固件升级后先开演练模式跑一遍。
 - **凭据**：爱快密码和网页密码在 compose 环境变量里明文，compose 文件请收紧权限（600），
   不要提交到 Git；审计日志里的密码类字段会自动打码。经反向代理暴露到公网时，
-  务必用强 `AUTH_PASS` 并确认代理走 HTTPS。
+  务必用强 `AUTH_PASS` 并确认代理走 HTTPS（HTTPS 下 cookie 自动带 `Secure` 并下发 HSTS，也可设 `COOKIE_SECURE=1` 强制）；建议同时设 `ALLOWED_HOSTS` 白名单防 DNS rebinding。会话密钥存 `/data/session.json`（600），登出即撤销该会话。
 
 ---
 

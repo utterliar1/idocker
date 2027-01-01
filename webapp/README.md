@@ -200,8 +200,14 @@ http://飞牛IP:3001/?autocheck=0                         关掉「打开页面�
 ### 登录
 
 开了 `AUTH_USER` / `AUTH_PASS` 后是标准登录页（不是浏览器原生弹框），密码管理器能识别、保存、自动填充。
-登录状态保持 7 天，签名 cookie（`HttpOnly` + `SameSite=Lax`）；改密码会让所有已发出的登录态立即失效；
-同一来源连错 5 次锁定 60 秒，Basic 失败与表单共用同一限流表。`curl` 仍可用 `-u 账号:密码` 走 Basic。
+登录状态保持 3 天，签名 cookie（`HttpOnly` + `SameSite=Lax`，经 HTTPS 时加 `Secure` 并下发 HSTS；
+局域网 HTTP 直连不加 `Secure` 保持可登录，`COOKIE_SECURE=1` 可强制）。会话签名密钥随机生成存
+`/data/session.json`（600 权限，随 data 备份），与密码解耦：token 不含明文用户名、泄露不能离线爆破密码；
+登出服务端撤销该会话（旧 cookie 立即失效），改密码不再自动踢掉所有会话——全量撤销删
+`/data/session.json` 后重启，或用 `SESSION_SECRET` 外部注入密钥。登出 POST-only，登录/登出带
+`Origin` 时必须同源。公网部署建议设 `ALLOWED_HOSTS`（逗号分隔的域名/IP:端口，支持 `*.example.com`）
+防 DNS rebinding，记得列全反代域名、局域网 IP 与 `localhost`。同一来源连错 5 次锁定 60 秒，
+Basic 失败与表单共用同一限流表。`curl` 仍可用 `-u 账号:密码` 走 Basic。
 
 ---
 

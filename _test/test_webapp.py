@@ -452,7 +452,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def raw_req(path, form=None, json_body=None, method=None, cookie=None, basic=None):
+def raw_req(path, form=None, json_body=None, method=None, cookie=None, basic=None, extra_headers=None):
     """发原始请求，返回 (状态码, 响应头 dict[小写], 文本)。"""
     data, headers = None, {}
     if form is not None:
@@ -464,6 +464,8 @@ def raw_req(path, form=None, json_body=None, method=None, cookie=None, basic=Non
     r = urllib.request.Request(BASE + path, data=data,
                                method=method or ("POST" if data else "GET"),
                                headers=headers)
+    for _k, _v in (extra_headers or {}).items():
+        r.add_header(_k, _v)
     if cookie:
         r.add_header("Cookie", cookie)
     if basic:
@@ -556,8 +558,7 @@ _code, _h, _ = raw_req("/api/logout", json_body={}, cookie=_token)
 ok("退出登录会清掉会话 cookie",
    _code == 200 and "Max-Age=0" in _h.get("set-cookie", ""), _h.get("set-cookie"))
 _code, _h, _ = raw_req("/api/logout", cookie=_token)
-ok("也支持直接访问 /api/logout 退出（方便放个退出链接）",
-   _code == 302 and _h.get("location") == "/login", (_code, _h.get("location")))
+ok("中-1 GET /api/logout 不再放行（POST-only）", _code == 405, _code)
 
 server._login_fails.clear()
 for _ in range(server.LOGIN_MAX_FAILS):
@@ -2445,6 +2446,112 @@ ok("高-2 写操作异常不自动重发不重登",
    _w53 and _calls53 == {"post": 1, "login": 0}, _calls53)
 
 _reset53()
+
+
+print("\n=== 54. cookie/会话安全（中-1/中-2/中-3）===")
+server._login_fails.clear()
+os.environ["AUTH_USER"] = "admin"
+os.environ["AUTH_PASS"] = "s3cret-pw-long-enough"
+for _k in ("COOKIE_SECURE", "ALLOWED_HOSTS", "SESSION_SECRET"):
+    os.environ.pop(_k, None)
+_login54 = {"username": "admin", "password": "s3cret-pw-long-enough", "next": "/"}
+
+# 中-2：HTTP 直连不加 Secure（保持可登录）、无 HSTS；安全头齐
+_code, _h, _ = raw_req("/api/login", form=_login54)
+_ck54 = _h.get("set-cookie", "")
+ok("中-2 HTTP 直连 cookie 无 Secure 且登录成功",
+   _code == 302 and "idocker_session=" in _ck54 and "Secure" not in _ck54,
+   (_code, _ck54))
+ok("中-2 HTTP 响应无 HSTS", "strict-transport-security" not in _h, list(_h))
+ok("安全头 nosniff/Referrer-Policy/X-Frame-Options/CSP frame-ancestors",
+   _h.get("x-content-type-options") == "nosniff"
+   and _h.get("referrer-policy") == "same-origin"
+   and _h.get("x-frame-options") == "DENY"
+   and "frame-ancestors 'none'" in _h.get("content-security-policy", ""), _h)
+_tok54 = _ck54.split("idocker_session=")[1].split(";")[0]
+import base64 as _b64
+_raw54 = _b64.urlsafe_b64decode(_tok54.encode()).decode()
+ok("中-3 token 不含明文用户名", "admin" not in _raw54, _raw54)
+ok("中-3 TTL 缩短到 3 天", server.SESSION_TTL == 3 * 24 * 3600
+   and "Max-Age=%d" % (3 * 24 * 3600) in _ck54, _ck54)
+
+# 中-2：X-Forwarded-Proto=https 时 Secure + HSTS
+_code, _h, _ = raw_req("/api/login", form=_login54,
+                       extra_headers={"X-Forwarded-Proto": "https"})
+ok("中-2 HTTPS 反代 cookie 带 Secure",
+   _code == 302 and "; Secure" in _h.get("set-cookie", ""), _h.get("set-cookie"))
+ok("中-2 HTTPS 响应带 HSTS（无 includeSubDomains/preload）",
+   _h.get("strict-transport-security") == "max-age=15552000",
+   _h.get("strict-transport-security"))
+
+# 中-2：COOKIE_SECURE=1 强制
+os.environ["COOKIE_SECURE"] = "1"
+_code, _h, _ = raw_req("/api/login", form=_login54)
+ok("中-2 COOKIE_SECURE=1 强制 Secure+HSTS",
+   "; Secure" in _h.get("set-cookie", "")
+   and "strict-transport-security" in _h, _h.get("set-cookie"))
+os.environ.pop("COOKIE_SECURE", None)
+
+# 中-3：密钥文件 600、重启（重读文件）后会话仍有效
+_sess_file = os.path.join(DATA, "session.json")
+ok("中-3 会话密钥文件落盘且权限 600",
+   os.path.isfile(_sess_file)
+   and (os.stat(_sess_file).st_mode & 0o777) == 0o600,
+   oct(os.stat(_sess_file).st_mode & 0o777) if os.path.exists(_sess_file) else "missing")
+ok("中-3 同密钥重读后旧 token 仍有效（模拟重启）",
+   server.read_session_token(_tok54) == "admin")
+# 改密码不再是唯一撤销手段：密钥与密码解耦，改密码后 token 仍有效，
+# 撤销靠登出/代次（下面验证）；同时签名不能拿密码离线验证
+os.environ["AUTH_PASS"] = "another-password-123"
+ok("中-3 改密码后 token 仍有效（密钥与密码解耦）",
+   server.read_session_token(_tok54) == "admin")
+os.environ["AUTH_PASS"] = "s3cret-pw-long-enough"
+
+# 中-3：登出后旧 token 立即失效（服务端撤销），其他会话不受影响
+_code, _h, _ = raw_req("/api/login", form=_login54)
+_tok54b = _h.get("set-cookie", "").split("idocker_session=")[1].split(";")[0]
+_code, _h, _ = raw_req("/api/logout", json_body={},
+                       cookie="idocker_session=" + _tok54)
+ok("中-3 登出清 cookie", _code == 200 and "Max-Age=0" in _h.get("set-cookie", ""))
+ok("中-3 登出后旧 token 失效（不可重放）",
+   raw_req("/api/health", cookie="idocker_session=" + _tok54)[0] == 401)
+ok("中-3 其他会话不受登出影响",
+   raw_req("/api/health", cookie="idocker_session=" + _tok54b)[0] == 200)
+getattr(server, "revoke_all_sessions", lambda: None)()
+ok("中-3 代次递增全量撤销",
+   raw_req("/api/health", cookie="idocker_session=" + _tok54b)[0] == 401)
+
+# 中-1：登录/登出跨站 Origin 被拒；无 Origin 脚本兼容
+_code, _, _ = raw_req("/api/login", form=_login54,
+                      extra_headers={"Origin": "http://evil.example"})
+ok("中-1 登录跨站 Origin 被拒", _code == 403, _code)
+_code, _h, _ = raw_req("/api/login", form=_login54)
+_tok54c = _h.get("set-cookie", "").split("idocker_session=")[1].split(";")[0]
+_code, _, _ = raw_req("/api/logout", json_body={},
+                      cookie="idocker_session=" + _tok54c,
+                      extra_headers={"Origin": "http://evil.example"})
+ok("中-1 登出跨站 Origin 被拒且会话未被撤销",
+   _code == 403
+   and raw_req("/api/health", cookie="idocker_session=" + _tok54c)[0] == 200, _code)
+
+# 中-1：Host 白名单
+os.environ["ALLOWED_HOSTS"] = "nas.example.com,192.168.1.10:3001,localhost"
+ok("中-1 白名单启用时陌生 Host 被拒",
+   raw_req("/api/health", basic=("admin", "s3cret-pw-long-enough"),
+           extra_headers={"Host": "evil.example"})[0] == 403)
+ok("中-1 白名单内域名放行（任意端口）",
+   raw_req("/api/health", basic=("admin", "s3cret-pw-long-enough"),
+           extra_headers={"Host": "nas.example.com:8443"})[0] == 200)
+ok("中-1 白名单 IP:端口精确匹配放行、端口不对拒绝",
+   raw_req("/api/health", basic=("admin", "s3cret-pw-long-enough"),
+           extra_headers={"Host": "192.168.1.10:3001"})[0] == 200
+   and raw_req("/api/health", basic=("admin", "s3cret-pw-long-enough"),
+               extra_headers={"Host": "192.168.1.10:9999"})[0] == 403)
+os.environ.pop("ALLOWED_HOSTS", None)
+ok("中-1 未设 ALLOWED_HOSTS 不启用（不锁死直连）",
+   raw_req("/api/health", basic=("admin", "s3cret-pw-long-enough"),
+           extra_headers={"Host": "anything.example"})[0] == 200)
+server._login_fails.clear()
 
 # ---- 收尾：把还在跑的任务等完、把两个 HTTP 服务关掉再退出 ----
 # 否则守护线程会在解释器最终化时被硬杀，容易在退出阶段炸掉（CI 上实测 exit 139，

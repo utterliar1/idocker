@@ -36,6 +36,7 @@ import html
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -55,7 +56,7 @@ import notify as N             # noqa: E402
 import scheduler as SC         # noqa: E402
 import store as S              # noqa: E402
 
-VERSION = "1.6.7"
+VERSION = "1.6.8"
 CFG = A.load_config()
 MANAGER = J.JobManager(CFG)
 # 持久化设置：页面里改的下载超时、定时任务、通知时机都落在这里（Docker 卷 /data）
@@ -122,7 +123,7 @@ class ApiError(Exception):
 # 兼容：Authorization: Basic 头照旧接受（curl、脚本、旧书签、CI 都不受影响）。
 # =================================================================
 COOKIE_NAME = "idocker_session"
-SESSION_TTL = 7 * 24 * 3600        # 登录状态保持 7 天，期间免登录
+SESSION_TTL = 3 * 24 * 3600        # 登录状态保持 3 天（中-3：缩短泄露窗口）
 LOGIN_MAX_FAILS = 5                # 同一来源连续失败次数上限
 LOGIN_LOCK_SECONDS = 60            # 触发上限后锁多久
 LOGIN_FAILS_MAX_KEYS = 512         # 失败记录表最多保留多少个来源，防无界增长
@@ -217,44 +218,144 @@ def auth_warnings():
     return out
 
 
-def _session_secret():
-    """会话签名密钥：从当前账号密码派生。
+# 会话状态落盘 /data/session.json（600）：随机签名密钥 + 会话代次 + 已撤销
+# token id。密钥与登录密码解耦（中-3）：泄露的 token 签名不能离线爆破密码；
+# 登出把该 token 的 jti 记入撤销表，重启不丢；改密码不再自动踢掉所有会话，
+# 要全量撤销就删掉这个文件（或调 revoke_all_sessions 递增代次）后重启。
+# env SESSION_SECRET 可覆盖文件里的密钥（多实例/外部注入时用），撤销表仍落盘。
+_session_lock = threading.Lock()
 
-    这样不用新增配置项、也不用落盘；改了密码，所有已发出的 cookie 立即失效。
-    """
-    seed = "idocker-session-v1|%s|%s" % (os.environ.get("AUTH_USER") or "",
-                                         os.environ.get("AUTH_PASS") or "")
-    return hashlib.sha256(seed.encode("utf-8")).digest()
+
+def _session_state_path():
+    return os.path.join(CFG.get("data_dir") or "/data", "session.json")
+
+
+def _load_session_state():
+    """读会话状态；不存在/损坏就生成新密钥落盘（旧会话随之失效，属预期）。"""
+    path = _session_state_path()
+    state = None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:                                       # noqa: BLE001
+        state = None
+    if not isinstance(state, dict) or not state.get("secret"):
+        state = {"secret": secrets.token_hex(32), "gen": 1, "revoked": {}}
+        _save_session_state(state)
+        return state
+    state.setdefault("gen", 1)
+    if not isinstance(state.get("revoked"), dict):
+        state["revoked"] = {}
+    return state
+
+
+def _save_session_state(state):
+    path = _session_state_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _session_secret(state):
+    env = os.environ.get("SESSION_SECRET") or ""
+    if env:
+        return hashlib.sha256(("idocker-session-secret-v2|" + env).encode("utf-8")).digest()
+    return bytes.fromhex(state["secret"])
+
+
+def _user_hash(user):
+    return hashlib.sha256(("idocker-user|" + str(user)).encode("utf-8")).hexdigest()[:16]
 
 
 def make_session_token(user, ttl=SESSION_TTL):
-    """生成「用户名|过期时间|HMAC 签名」并 base64 编码 —— 无状态，重启也不掉线。"""
-    exp = int(time.time()) + int(ttl)
-    payload = "%s|%d" % (user, exp)
-    sig = hmac.new(_session_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return base64.urlsafe_b64encode(("%s|%s" % (payload, sig)).encode("utf-8")).decode("ascii")
+    """生成 v2 token：随机 jti + 用户名哈希 + 过期 + 代次，HMAC 签名。
+
+    不含明文用户名；签名密钥是随机值，与密码无关。
+    """
+    with _session_lock:
+        state = _load_session_state()
+        exp = int(time.time()) + int(ttl)
+        payload = "v2|%s|%s|%d|%d" % (secrets.token_hex(16), _user_hash(user),
+                                      exp, int(state["gen"]))
+        sig = hmac.new(_session_secret(state), payload.encode("utf-8"),
+                       hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(
+        ("%s|%s" % (payload, sig)).encode("utf-8")).decode("ascii")
+
+
+def _parse_session_token(token):
+    """验签并拆 token；签名不对/格式不对返回 None（不查过期与撤销）。"""
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+    except Exception:                                       # noqa: BLE001
+        return None
+    payload, _, sig = raw.rpartition("|")
+    parts = payload.split("|")
+    if len(parts) != 5 or parts[0] != "v2" or not sig:
+        return None
+    with _session_lock:
+        state = _load_session_state()
+        want = hmac.new(_session_secret(state), payload.encode("utf-8"),
+                        hashlib.sha256).hexdigest()
+    if not _digest_eq(sig, want):
+        return None
+    try:
+        return {"jti": parts[1], "uh": parts[2], "exp": int(parts[3]),
+                "gen": int(parts[4]), "state": state}
+    except ValueError:
+        return None
 
 
 def read_session_token(token):
-    """校验签名与有效期，通过则返回用户名，否则 None。"""
-    try:
-        raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
-    except Exception:                                           # noqa: BLE001
+    """校验签名、有效期、代次与撤销表，通过则返回当前用户名，否则 None。"""
+    info = _parse_session_token(token)
+    if not info or info["exp"] < time.time():
         return None
-    user, _, rest = raw.partition("|")
-    exp_s, _, sig = rest.partition("|")
-    if not user or not exp_s or not sig:
+    state = info["state"]
+    if info["gen"] != int(state["gen"]):
         return None
-    payload = "%s|%s" % (user, exp_s)
-    want = hmac.new(_session_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not _digest_eq(sig, want):       # 防时序攻击；且非 ASCII 签名不抛 TypeError
+    if info["jti"] in state["revoked"]:
         return None
-    try:
-        if int(exp_s) < time.time():
-            return None                                         # 过期
-    except ValueError:
+    if not _digest_eq(info["uh"], _user_hash(_auth_user())):
         return None
-    return user
+    return _auth_user()
+
+
+def revoke_session_token(token):
+    """登出撤销：把该 token 的 jti 记入撤销表落盘，旧 cookie 立即失效。"""
+    info = _parse_session_token(token)
+    if not info:
+        return
+    with _session_lock:
+        state = _load_session_state()
+        now = int(time.time())
+        state["revoked"] = {k: v for k, v in state["revoked"].items()
+                            if isinstance(v, (int, float)) and v > now}
+        state["revoked"][info["jti"]] = info["exp"]
+        _save_session_state(state)
+
+
+def revoke_all_sessions():
+    """全量撤销：递增会话代次，所有已发 token 立即失效。"""
+    with _session_lock:
+        state = _load_session_state()
+        state["gen"] = int(state["gen"]) + 1
+        state["revoked"] = {}
+        _save_session_state(state)
 
 
 def parse_cookies(header):
@@ -379,7 +480,7 @@ button:hover { background: #1d4ed8; }
     <input type="hidden" name="next" value="{{NEXT}}">
     <button type="submit">登录</button>
   </form>
-  <p class="tip">登录状态保持 7 天。浏览器 / 密码管理器会提示保存，下次可自动填充。</p>
+  <p class="tip">登录状态保持 3 天。浏览器 / 密码管理器会提示保存，下次可自动填充。</p>
 </main>
 </body>
 </html>
@@ -422,6 +523,67 @@ class Handler(BaseHTTPRequestHandler):
         # 内网直连场景，不解析 X-Forwarded-For：那个头客户端可以随便编，
         # 拿它做限速等于把限速关掉。
         return self.client_address[0] if self.client_address else "?"
+
+    def _is_https(self):
+        """请求是否经 HTTPS 到达：反代的 X-Forwarded-Proto，或 env 强制。
+
+        COOKIE_SECURE=1 时无条件按 HTTPS 处理（只经 HTTPS 反代暴露时用）；
+        局域网 HTTP 直连不加 Secure，否则浏览器不回传 cookie、登录不了。
+        直连时客户端可伪造 X-Forwarded-Proto，但影响仅限于自己这条响应
+        （拿到 Secure cookie / HSTS 头，HSTS 在 HTTP 下浏览器直接忽略）。
+        """
+        if (os.environ.get("COOKIE_SECURE") or "").strip().lower() in ("1", "true", "yes"):
+            return True
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _host_ok(self):
+        """Host 白名单（中-1，防 DNS rebinding）。env ALLOWED_HOSTS 未设不启用。
+
+        逗号分隔，条目可写域名（任意端口）、域名:端口、IP、IP:端口，
+        也支持 *.example.com 通配子域。启用后记得把反代域名、局域网 IP、
+        以及健康检查用的 localhost 都列进去，否则会被自己挡在外面。
+        """
+        raw = (os.environ.get("ALLOWED_HOSTS") or "").strip()
+        if not raw:
+            return True
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        try:
+            split = urllib.parse.urlsplit("//" + host)
+            hostname, port = split.hostname or "", split.port
+        except ValueError:
+            return False
+        for entry in raw.split(","):
+            entry = entry.strip().lower()
+            if not entry:
+                continue
+            if entry.startswith("*."):
+                if hostname.endswith(entry[1:]) and hostname != entry[2:]:
+                    return True
+                continue
+            try:
+                esplit = urllib.parse.urlsplit("//" + entry)
+                ehost, eport = esplit.hostname or entry, esplit.port
+            except ValueError:
+                continue
+            if ehost == hostname and (eport is None or eport == port):
+                return True
+        return False
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        # 安全响应头（低-3 顺带）：管理台不该被 iframe 嵌套、不该被嗅探类型。
+        # 前端无 iframe 需求（已核对 static/），DENY + frame-ancestors 双写
+        # 兼容老浏览器。HSTS 只在 HTTPS 下发，不带 includeSubDomains/preload，
+        # 避免影响同域下其他服务。
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        if self._is_https():
+            self.send_header("Strict-Transport-Security", "max-age=15552000")
 
     def _auth_ok(self):
         if not auth_enabled():
@@ -529,15 +691,22 @@ class Handler(BaseHTTPRequestHandler):
         target = self.path if self.path.startswith("/") else "/"
         return self._redirect("/login?next=" + urllib.parse.quote(target, safe="/"))
 
+    def _cookie_attrs(self):
+        # 经 HTTPS（lucky 反代）下发 Secure，防 cookie 降级到 HTTP 被截；
+        # 局域网 HTTP 直连不加，保持可登录（见 _is_https）。
+        return "; Secure" if self._is_https() else ""
+
     def _set_session_cookie(self, user):
         self.send_header(
             "Set-Cookie",
-            "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
-            % (COOKIE_NAME, make_session_token(user), SESSION_TTL))
+            "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax%s"
+            % (COOKIE_NAME, make_session_token(user), SESSION_TTL,
+               self._cookie_attrs()))
 
     def _clear_session_cookie(self):
         self.send_header("Set-Cookie",
-                         "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" % COOKIE_NAME)
+                         "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax%s"
+                         % (COOKIE_NAME, self._cookie_attrs()))
 
     def _login_page(self, error="", username="", next_url="/"):
         return self._send_html(render_login_page(error, username, next_url),
@@ -613,6 +782,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._login_page(message, username, next_url)
 
     def _do_logout(self):
+        # 服务端撤销该会话（中-3）：只清客户端 cookie 的话，旧 token
+        # 在 TTL 内仍可重放。撤销表落盘，重启不丢。
+        token = parse_cookies(self.headers.get("Cookie")).get(COOKIE_NAME) or ""
+        if token:
+            try:
+                revoke_session_token(token)
+            except Exception:                               # noqa: BLE001
+                pass
         if self._is_json_client():
             self.send_response(200)
             self._clear_session_cookie()
@@ -687,6 +864,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if not self._host_ok():
+            return self._send_error_json("Host 不在白名单内", 403)
 
         # 登录页必须放行，否则会陷入「要登录得先开页面、要开页面得先登录」的死循环
         if path == "/login":
@@ -695,8 +874,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect(safe_next(next_url))
             return self._login_page("", next_url=next_url)
 
-        if path == "/api/logout":               # 也支持 GET，方便直接放一个退出链接
-            return self._do_logout()
+        if path == "/api/logout":
+            # 登出 POST-only（中-1）：GET 退出链接可被跨站 <img> 触发，
+            # 且旧实现鉴权前放行。前端本来就用 POST fetch。
+            return self._send_error_json("登出请用 POST", 405)
 
         if not self._auth_ok():
             return self._deny()
@@ -828,6 +1009,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if not self._host_ok():
+            return self._send_error_json("Host 不在白名单内", 403)
+        # 登录/登出也纳入 CSRF 检查（中-1）：带 Origin 就必须同源；
+        # 无 Origin 的 curl/脚本照旧放行（兼容取舍，登录本身有密码+限流）。
+        if path in ("/api/login", "/api/logout") and not self._csrf_ok():
+            return self._send_error_json("跨站请求被拒绝", 403)
         if path == "/api/login":
             return self._do_login()
         if path == "/api/logout":

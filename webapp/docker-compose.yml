@@ -25,7 +25,7 @@ services:
     # 想跳过本地构建、直接用 CI 产出的官方镜像，就注释掉上面的 build:，
     # 并把下面这行换成：
     #   image: ghcr.io/utterliar1/idocker:latest
-    image: idocker:1.6.7
+    image: idocker:1.6.8
     container_name: idocker
     restart: unless-stopped
 
@@ -44,12 +44,22 @@ services:
       IKUAI_PASS: "${IKUAI_PASS:?必须在 .env 设置 IKUAI_PASS（爱快登录密码）}"
 
       # ---------- 必填：网页登录 ----------
-      # 打开网页会看到登录页（标准表单，密码管理器可自动填充），登录后 7 天免重复登录。
+      # 打开网页会看到登录页（标准表单，密码管理器可自动填充），登录后 3 天免重复登录。
       # AUTH_PASS 没有默认值：没在 .env 设置时 compose 直接报错，不会用公开
       # 已知占位符起服务。AUTH_USER / AUTH_PASS 必须成对设置且密码不能是
       # 文档占位符，否则服务 fail-closed 拒绝一切登录（升级前先确认 .env）。
       AUTH_USER: "${AUTH_USER:-admin}"
       AUTH_PASS: "${AUTH_PASS:?必须在 .env 设置 AUTH_PASS（网页访问强密码）}"
+      # 会话签名密钥默认随机生成存 /data/session.json（600），与密码解耦；
+      # 一般不用设。SESSION_SECRET 可外部注入覆盖（换了它所有登录态失效）。
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      # 经 HTTPS 反代暴露时建议 COOKIE_SECURE=1 强制 Secure cookie + HSTS；
+      # 不设则按反代的 X-Forwarded-Proto 自动判断，局域网 HTTP 直连不受影响。
+      COOKIE_SECURE: "${COOKIE_SECURE:-}"
+      # Host 白名单（防 DNS rebinding），逗号分隔，如
+      # ALLOWED_HOSTS=idocker.example.com,192.168.1.10:3001,localhost
+      # 不设不启用；启用时记得列全反代域名/局域网 IP/localhost（健康检查）。
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
 
       # ---------- 可选 ----------
       WEB_PORT: "8088"
