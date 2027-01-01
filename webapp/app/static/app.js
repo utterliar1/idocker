@@ -129,6 +129,43 @@
     el.classList.remove("hidden");
   }
 
+  // 未完成意图 / IPAM 标记 / 启动对账（高-3/中-8）：持续提示到人工清除。
+  // 文案全部 esc()，清除按钮走 /api/alerts/clear 后刷新概览。
+  function renderAlerts(alerts) {
+    var el = $("alertBanner");
+    if (!el) return;
+    alerts = alerts || {};
+    var lines = [];
+    (alerts.reconcile || []).forEach(function (n) {
+      lines.push('<div>⚠ ' + esc(n) + '</div>');
+    });
+    (alerts.intents || []).forEach(function (x) {
+      lines.push('<div>⚠ 未完成意图：' + esc(x.container) + ' ' +
+        esc(x.from_tag) + ' → ' + esc(x.to_tag) + '，停在阶段 ' +
+        esc(x.stage) + (x.note ? '（' + esc(x.note) + '）' : '') +
+        ' <button class="btn tiny ghost alert-clear" data-kind="intent" data-id="' +
+        esc(x.id) + '">已处理，清除</button></div>');
+    });
+    (alerts.ipam || []).forEach(function (x) {
+      lines.push('<div>⚠ IPAM 嫌疑：' + esc(x.container || x.network || "") +
+        (x.ip ? ' IP ' + esc(x.ip) : '') + '（' + esc(x.kind) +
+        (x.count > 1 ? ' ×' + esc(x.count) : '') + '）' +
+        (x.context ? ' ' + esc(x.context) : '') +
+        ' <button class="btn tiny ghost alert-clear" data-kind="ipam" data-id="' +
+        esc(x.id) + '">已处理，清除</button></div>');
+    });
+    if (!lines.length) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+    el.innerHTML = lines.join("");
+    el.classList.remove("hidden");
+    Array.prototype.forEach.call(el.querySelectorAll(".alert-clear"), function (b) {
+      b.addEventListener("click", function () {
+        api("/api/alerts/clear", { kind: b.dataset.kind, id: b.dataset.id })
+          .then(function () { loadOverview({ silent: true }); })
+          .catch(function (e) { showBanner("errBanner", "清除失败：" + e.message); });
+      });
+    });
+  }
+
   function fmtTime(ts) {
     if (!ts) return "-";
     var d = new Date(ts * 1000);
@@ -281,6 +318,7 @@
       state.checkAt = ck.at_str || "";
       $("checkTime").textContent = state.checkAt ? ("上次检测 " + state.checkAt.slice(5)) : "";
 
+      renderAlerts(d.alerts);
       renderContainers();
       renderHistory(d.history || []);
       applySettings(d.settings || {});
@@ -412,7 +450,12 @@
     });
   }
   function pinnedContainers() {
-    return sortedContainers().filter(function (c) { return pinStatusOf(c) === "ahead"; });
+    // ahead=latest 已更新；stuck=停在版本号 tag 内容等于 latest 却未跟随
+    // （搬运半途）。两者处置相同：切回 latest。
+    return sortedContainers().filter(function (c) {
+      var p = pinStatusOf(c);
+      return p === "ahead" || p === "stuck";
+    });
   }
   function updatableContainers() {
     return sortedContainers().filter(function (c) { return checkStatusOf(c) === "newer"; });
@@ -438,7 +481,7 @@
       else if (k === "newer") newer++;
       else if (k === "latest") latest++;
       else if (k === "failed") failed++;
-      if (pinStatusOf(c) === "ahead") pinned++;
+      if (pinStatusOf(c) === "ahead" || pinStatusOf(c) === "stuck") pinned++;
       // 锁在版本号 tag 上、但上游同一条线已有更高版本（1.37.5 → 1.37.6）
       if (k !== "newer" && newTagOf(c)) upgradable++;
     });
@@ -485,8 +528,8 @@
     }
     if (pinned) {
       stat.className = "upd-stat pinned";
-      stat.textContent = "⚑ 另有 " + pinned + " 个容器锁定在固定版本 tag，" +
-        "其 latest 已发布更新（锁定状态下不会自动算作「可更新」）";
+      stat.textContent = "⚑ 另有 " + pinned + " 个容器锁定在固定版本 tag" +
+        "（latest 已更新，或内容等于 latest 却未跟随），不会自动算作「可更新」";
       showPin();
       return;
     }
@@ -572,7 +615,7 @@
                         failed: ["failed", "查询失败"], running: ["running", "更新中"],
                         skipped: ["gray", "已跳过"] }[st]
                       || ["", "未检测"];
-          var pin = pinStatusOf(c) === "ahead";
+          var pin = pinStatusOf(c) === "ahead" || pinStatusOf(c) === "stuck";
           var running = String(c.state) === "running";
           var led = running ? "up" : "down";
           var nt = (st !== "newer") ? newTagOf(c) : "";

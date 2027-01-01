@@ -56,7 +56,7 @@ import notify as N             # noqa: E402
 import scheduler as SC         # noqa: E402
 import store as S              # noqa: E402
 
-VERSION = "1.6.8"
+VERSION = "1.6.9"
 CFG = A.load_config()
 MANAGER = J.JobManager(CFG)
 # 持久化设置：页面里改的下载超时、定时任务、通知时机都落在这里（Docker 卷 /data）
@@ -653,12 +653,23 @@ class Handler(BaseHTTPRequestHandler):
         """执行一次管理动作并记账。
 
         失败也要记：管理台里「点了删除但被拒绝」本身就是需要留痕的事件。
+        管理写与 update/check 任务共享写锁（中-9）：任务在跑时直接拒绝
+        （409，明说原因），不排队 —— 搬运中间态里删镜像/停容器正是把
+        容器卡进「已删未建」的路径。被拒绝也记审计。
         """
+        try:
+            MANAGER.acquire_mgmt_write()
+        except J.BusyError as e:
+            AUDIT.add(action, target, str(e), ok=False, params=params,
+                      user=self._user())
+            raise ApiError(str(e), 409)
         try:
             result = with_client(fn)
         except (D.OpError, A.IKuaiError) as e:
             AUDIT.add(action, target, str(e), ok=False, params=params, user=self._user())
             raise
+        finally:
+            MANAGER.release_mgmt_write()
         ok, detail = True, "成功"
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bool):
             ok, detail = result
@@ -1032,7 +1043,12 @@ class Handler(BaseHTTPRequestHandler):
                 names = [str(n) for n in names if str(n).strip()] \
                     if isinstance(names, list) else []
                 exclude = STORE.check_exclude() if body.get("auto") else None
-                job = MANAGER.create("check", names, check_exclude=exclude)
+                try:
+                    job = MANAGER.create("check", names, check_exclude=exclude)
+                except J.BusyError as e:
+                    # update 在跑时检测跳过并明说（中-9），不把中间态
+                    # 写进检测结论。autocheck 收到 409 静默即可。
+                    raise ApiError(str(e), 409)
                 return self._send_json({"ok": True, "job_id": job.id})
             if path == "/api/update":
                 names = body.get("containers") or ([body["container"]] if body.get("container") else [])
@@ -1135,6 +1151,23 @@ class Handler(BaseHTTPRequestHandler):
                                            lambda ik: D.service_action(ik, action))
                 return self._send_json({"ok": True, "data": {"ok": ok, "detail": detail}})
 
+            if path == "/api/alerts/clear":
+                # 清除意图/IPAM 标记（人工确认已处理后）。只动本地标记
+                # 文件，不碰爱快；记审计留痕。
+                kind = str(body.get("kind") or "").strip()
+                mid = str(body.get("id") or "").strip()
+                if kind == "intent":
+                    n = MANAGER.intent_clear(intent_id=mid)
+                elif kind == "ipam":
+                    n = MANAGER.ipam_clear(mark_id=mid)
+                else:
+                    raise ApiError("kind 只能是 intent 或 ipam")
+                AUDIT.add("alerts.clear", "%s:%s" % (kind, mid),
+                          "清除 %d 条" % n, ok=True, params=body,
+                          user=self._user())
+                return self._send_json({"ok": True,
+                                        "data": {"cleared": n,
+                                                 "alerts": MANAGER.alerts()}})
             if path == "/api/settings":
                 if body.get("pull_timeout") is not None:
                     CFG["pull_timeout"] = STORE.set_pull_timeout(body.get("pull_timeout"))
@@ -1220,8 +1253,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError("这条任务没有选择目标容器")
         # 「立即执行」是用户当场点的，口径同手动：检测不套豁免名单
         # （auto=True 只保留给更新的 digest 比对语义）。
-        job = MANAGER.create(item["mode"], item["targets"], item.get("tag") or None,
-                             auto=True, schedule_id=sid, check_exclude=None)
+        try:
+            job = MANAGER.create(item["mode"], item["targets"],
+                                 item.get("tag") or None,
+                                 auto=True, schedule_id=sid, check_exclude=None)
+        except J.BusyError as e:
+            raise ApiError(str(e), 409)
         STORE.mark_run(sid, job.id)
         view = self._schedules_view()
         view["job_id"] = job.id
@@ -1274,6 +1311,9 @@ class Handler(BaseHTTPRequestHandler):
         # 实测 overview 59KB 里有 44KB 是历史日志，每 60 秒白传一遍。
         data["history"] = [history_brief(h) for h in MANAGER.history[:10]]
         data["check"] = MANAGER.last_check()      # 上次检测结果，页面刷新后仍能显示上游状态
+        # 未完成意图 / IPAM 标记 / 启动对账结论（高-3/中-8）：概览持续提示，
+        # 人工确认处理后经 /api/alerts/clear 清除。snapshot 不下发（含 env）。
+        data["alerts"] = MANAGER.alerts()
         data["settings"] = self._schedules_view()  # 下载超时 + 定时任务
         return data
 
@@ -1351,6 +1391,22 @@ def main():
         print("⚠ 未配置 IKUAI_URL，页面能打开但无法读取容器", flush=True)
 
     SCHEDULER.start()                              # 定时任务从这一刻开始计时
+    # 启动对账（高-3）：上次进程若在更新/搬运半途被杀，intents.json 里
+    # 留有未完成意图。后台线程对账：消失的按快照重建，其余只提示
+    # （概览 alerts 持续展示），不阻塞端口监听。
+    if MANAGER.intents() and CFG["router"]["url"]:
+        def _reconcile():
+            try:
+                notes = with_client(
+                    lambda ik: MANAGER.reconcile(
+                        ik, log=lambda m: print("[对账] %s" % m, flush=True)))
+                if not notes:
+                    print("[对账] 未完成意图已全部收尾", flush=True)
+            except Exception as e:                          # noqa: BLE001
+                print("[对账] 失败（%s），意图保留，概览会持续提示" % e,
+                      flush=True)
+        threading.Thread(target=_reconcile, daemon=True,
+                         name="ikuai-reconcile").start()
     for it in STORE.schedules():
         if it.get("enabled"):
             print("  ⏱ %s → %s" % (it["name"], S.describe_frequency(it)), flush=True)

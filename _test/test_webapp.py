@@ -885,7 +885,7 @@ finally:
 ok("复用检测任务登记第二个计划", _reused2 is _fake_check and "schedule-b" in _fake_check.schedule_ids)
 class _CaptureStore(object):
     def __init__(self): self.results = []
-    def mark_result(self, sid, status, message): self.results.append((sid, status, message))
+    def mark_result(self, sid, status, message, job_id=""): self.results.append((sid, status, message))
 from scheduler import Scheduler as _Scheduler
 _capture = _CaptureStore()
 _fake_check.ok = True
@@ -2552,6 +2552,351 @@ ok("中-1 未设 ALLOWED_HOSTS 不启用（不锁死直连）",
    raw_req("/api/health", basic=("admin", "s3cret-pw-long-enough"),
            extra_headers={"Host": "anything.example"})[0] == 200)
 server._login_fails.clear()
+
+print("\n=== 55. 第三批：恢复与并发（高-3/中-8/中-9/中-18）===")
+# 54 节末尾认证还开着；本节用无认证口径，恢复初始状态
+os.environ.pop("AUTH_USER", None)
+os.environ.pop("AUTH_PASS", None)
+server._login_fails.clear()
+
+_tmp55 = tempfile.mkdtemp(prefix="ikuai-batch3-")
+_mgr55 = _jobs_mod.JobManager(dict(server.CFG, data_dir=_tmp55))
+_job55 = _jobs_mod.Job("update", ["demo"])
+_job55.manager = _mgr55
+_snap55 = {"name": "demo", "image": "example/demo:latest",
+           "interface": "doc_docker", "ipaddr": "192.168.3.50",
+           "mounts": "/data:/data", "env": "SECRET=should-not-leak",
+           "enabled": "yes", "auto_start": 1}
+try:
+    _mgr55.intent_begin(_job55, "demo", "example/demo", "latest", "latest",
+                        _snap55, kind="hoist")
+    _ints55 = _mgr55.intents()
+    ok("高-3 意图落盘（容器/原目标 tag/阶段/快照）",
+       len(_ints55) == 1 and _ints55[0]["stage"] == "planned"
+       and _ints55[0]["snapshot"]["image"] == "example/demo:latest",
+       _ints55)
+    ok("高-3 intents.json 权限 600（快照含 env）",
+       (os.stat(os.path.join(_tmp55, "intents.json")).st_mode & 0o777) == 0o600)
+    _mgr55.intent_stage(_job55.id, "demo", "hoist-on-version-tag",
+                        snapshot=dict(_snap55, image="example/demo:1.2.3"))
+    _ints55 = _mgr55.intents()
+    ok("高-3 阶段推进且快照同步更新到版本号 payload",
+       _ints55[0]["stage"] == "hoist-on-version-tag"
+       and _ints55[0]["snapshot"]["image"] == "example/demo:1.2.3", _ints55)
+    ok("高-3 概览 alerts 不下发 snapshot/env",
+       "should-not-leak" not in json.dumps(_mgr55.alerts())
+       and "snapshot" not in json.dumps(_mgr55.alerts()["intents"]))
+    # 任务正常结束 sweep：普通意图清掉，attention 保留
+    _mgr55.intent_begin(_job55, "other", "example/other", "1.0", "2.0", _snap55)
+    _mgr55.intent_stage(_job55.id, "demo", "attention:hoist-on-version-tag",
+                        note="停在 1.2.3")
+    _mgr55._sweep_job_intents(_job55)
+    _left55 = _mgr55.intents()
+    ok("高-3 任务结束清普通意图、保留 attention",
+       len(_left55) == 1 and _left55[0]["container"] == "demo", _left55)
+    ok("高-3 意图可按 id 清除",
+       _mgr55.intent_clear(intent_id=_left55[0]["id"]) == 1
+       and _mgr55.intents() == [])
+except Exception as _e55:                                # noqa: BLE001
+    ok("高-3 意图落盘/推进/清除", False, _e55)
+
+
+class _FakeIK55(object):
+    """对账测试用假爱快：只实现容器 show/add 与网络 show。"""
+
+    def __init__(self, containers):
+        self.containers = containers
+        self.added = []
+
+    def call(self, func, action, param=None):
+        param = param or {}
+        if func == "docker_container" and action == "show":
+            return {"code": 0, "results": {"data": list(self.containers)}}
+        if func == "docker_container" and action == "add":
+            self.added.append(dict(param))
+            self.containers.append({
+                "id": "newid55", "name": param.get("name"),
+                "image": param.get("image"), "state": "running",
+                "status": "Up 1 second", "interface": param.get("interface"),
+                "ipaddr": param.get("ipaddr")})
+            return {"code": 0}
+        if func == "docker_network" and action == "show":
+            return {"code": 0, "results": {"data": []}}
+        return {"code": 0, "results": {}}
+
+
+def _reconcile55(containers, stage, snap_image="example/demo:1.2.3",
+                 from_tag="latest"):
+    mgr = _jobs_mod.JobManager(dict(server.CFG, data_dir=tempfile.mkdtemp(
+        prefix="ikuai-reconcile-")))
+    job = _jobs_mod.Job("update", ["demo"])
+    mgr.intent_begin(job, "demo", "example/demo", from_tag, "latest",
+                     dict(_snap55, image=snap_image), kind="hoist")
+    mgr.intent_stage(job.id, "demo", stage)
+    ik = _FakeIK55(containers)
+    notes = mgr.reconcile(ik, log=lambda m: None, tries=1, gap=0, poll=0.01)
+    return mgr, ik, notes
+
+
+try:
+    # 形态一：容器消失 + 有快照 → 自动重建并验证，清意图，写 IPAM 标记
+    _m55, _ik55, _n55 = _reconcile55([], "hoist-on-version-tag")
+    ok("高-3 对账：消失容器按快照重建且运行",
+       len(_ik55.added) == 1 and _ik55.containers[0]["state"] == "running"
+       and _ik55.containers[0]["image"] == "example/demo:1.2.3", _n55)
+    ok("高-3 对账：重建成功清意图并提示",
+       _m55.intents() == [] and any("重建" in n for n in _n55), _n55)
+    ok("中-8 消失事件写 IPAM 持久标记",
+       any(x["kind"] == "disappeared" and x["ip"] == "192.168.3.50"
+           for x in _m55.ipam_marks()), _m55.ipam_marks())
+    # 形态二：停在版本号 tag → 只提示切回，保留意图，不自动切换
+    _m55, _ik55, _n55 = _reconcile55(
+        [{"id": "x", "name": "demo", "image": "example/demo:1.2.3",
+          "state": "running", "status": "Up", "interface": "doc_docker",
+          "ipaddr": "192.168.3.50"}], "hoist-on-version-tag")
+    ok("高-3 对账：停版本号 tag 只提示切回、不自动动容器",
+       _ik55.added == [] and len(_m55.intents()) == 1
+       and any("切到 latest" in n for n in _n55), _n55)
+    # 形态三：已完成 / 没动过 → 清意图
+    _m55, _ik55, _n55 = _reconcile55(
+        [{"id": "x", "name": "demo", "image": "example/demo:latest",
+          "state": "running", "status": "Up", "interface": "doc_docker",
+          "ipaddr": "192.168.3.50"}], "verifying",
+        snap_image="example/demo:latest")
+    ok("高-3 对账：已在目标 tag 且运行 → 清意图",
+       _m55.intents() == [] and any("已完成" in n for n in _n55), _n55)
+    _m55, _ik55, _n55 = _reconcile55(
+        [{"id": "x", "name": "demo", "image": "example/demo:1.2.3",
+          "state": "running", "status": "Up", "interface": "doc_docker",
+          "ipaddr": "192.168.3.50"}], "planned", from_tag="1.2.3")
+    ok("高-3 对账：改动前中断（仍原 tag）→ 清意图",
+       _m55.intents() == [] and any("无需处理" in n for n in _n55), _n55)
+    _m55, _ik55, _n55 = _reconcile55(
+        [{"id": "x", "name": "demo", "image": "example/demo:1.2.3",
+          "state": "created", "status": "Created", "interface": "doc_docker",
+          "ipaddr": "192.168.3.50"}], "hoist-on-version-tag")
+    ok("高-3/中-8 对账：卡 Created 提示 IPAM 并写标记",
+       any("IPAM" in n for n in _n55)
+       and any(x["kind"] == "created_fixed_ip" for x in _m55.ipam_marks()),
+       _n55)
+except Exception as _e55:                                # noqa: BLE001
+    ok("高-3 启动对账三形态", False, _e55)
+
+# IPAM 标记去重/清除 + 概览提示 + 清除 API
+try:
+    _mgr55.ipam_mark("demo", "disappeared", network="doc_docker",
+                     ip="192.168.3.50", context="第一次")
+    _mgr55.ipam_mark("demo", "disappeared", network="doc_docker",
+                     ip="192.168.3.50", context="第二次")
+    _marks55 = _mgr55.ipam_marks()
+    ok("中-8 IPAM 标记同类去重计数",
+       len(_marks55) == 1 and _marks55[0]["count"] == 2, _marks55)
+    server.MANAGER.ipam_mark("demo55", "network_members",
+                             network="doc_docker", context="成员多于容器")
+    _d55, _c55 = req("/api/overview")
+    _al55 = (_d55.get("data") or {}).get("alerts") or {}
+    ok("中-8 概览下发 alerts（ipam/intents/reconcile）",
+       _c55 == 200 and any(x["container"] == "demo55"
+                           for x in _al55.get("ipam") or []), _al55)
+    _mid55 = [x["id"] for x in _al55["ipam"] if x["container"] == "demo55"][0]
+    _d55, _c55 = req("/api/alerts/clear", {"kind": "ipam", "id": _mid55})
+    ok("中-8 标记可经 API 清除",
+       _c55 == 200 and _d55["data"]["cleared"] == 1
+       and not any(x["container"] == "demo55"
+                   for x in server.MANAGER.ipam_marks()), _d55)
+except Exception as _e55:                                # noqa: BLE001
+    ok("中-8 IPAM 标记与概览提示", False, _e55)
+
+# 共享写锁（中-9）
+try:
+    _mgr55.acquire_mgmt_write()
+    try:
+        _mgr55.create("update", ["demo"])
+        _busy55 = ""
+    except _jobs_mod.BusyError as _e55:
+        _busy55 = str(_e55)
+    finally:
+        _mgr55.release_mgmt_write()
+    ok("中-9 管理写占位期间 update 被拒", "管理写" in _busy55, _busy55)
+    _mgr55._busy = "fake-update"
+    try:
+        _mgr55.acquire_mgmt_write()
+        _busy55 = ""
+    except _jobs_mod.BusyError as _e55:
+        _busy55 = str(_e55)
+    ok("中-9 update 忙时管理写被拒并明说原因",
+       "更新任务" in _busy55 and "已拒绝" in _busy55, _busy55)
+    try:
+        _mgr55.create("check", [])
+        _busy55 = ""
+    except _jobs_mod.BusyError as _e55:
+        _busy55 = str(_e55)
+    ok("中-9 update 忙时 check 跳过并明说", "检测已跳过" in _busy55, _busy55)
+    _mgr55._busy = None
+    _mgr55._check_busy = "fake-check"
+    try:
+        _mgr55.create("update", ["demo"])
+        _busy55 = ""
+    except _jobs_mod.BusyError as _e55:
+        _busy55 = str(_e55)
+    finally:
+        _mgr55._check_busy = None
+    ok("中-9 check 忙时 update 被拒（不并发写 state）",
+       "检测任务" in _busy55, _busy55)
+    # API 层：update 忙时管理写与 check 都回 409
+    server.MANAGER._busy = "fake-update-55"
+    try:
+        _d55, _c55 = req("/api/images/delete",
+                         {"repo": "dreamacro/clash", "tag": "latest"})
+        _d55b, _c55b = req("/api/check", {})
+    finally:
+        server.MANAGER._busy = None
+    ok("中-9 API：update 忙时删镜像 409 明说原因",
+       _c55 == 409 and "更新任务" in json.dumps(_d55, ensure_ascii=False),
+       (_c55, _d55))
+    ok("中-9 API：update 忙时检测 409 跳过",
+       _c55b == 409 and "检测已跳过" in json.dumps(_d55b, ensure_ascii=False),
+       (_c55b, _d55b))
+except Exception as _e55:                                # noqa: BLE001
+    ok("中-9 共享写锁", False, _e55)
+    server.MANAGER._busy = None
+
+# 调度器（中-18）
+try:
+    import scheduler as _sched55
+
+    class _SchedStore55(object):
+        def __init__(self, items):
+            self.items = items
+            self.results = []
+            self.next_runs = {}
+
+        def schedules(self):
+            return [dict(x) for x in self.items]
+
+        def set_next_run(self, sid, ts):
+            if sid == "bad55":
+                raise RuntimeError("坏数据")
+            self.next_runs[sid] = ts
+            return True
+
+        def mark_result(self, sid, status, message="", job_id=""):
+            self.results.append((sid, status, message))
+
+        def mark_run(self, sid, job_id):
+            self.results.append((sid, "running", job_id))
+            return True
+
+        def check_exclude(self):
+            return []
+
+    class _SchedMgr55(object):
+        def __init__(self, busy=False):
+            self.busy = busy
+            self.created = []
+
+        def create(self, mode, targets, tag=None, auto=False, schedule_id="",
+                   check_exclude=None):
+            if self.busy:
+                raise _jobs_mod.BusyError("更新任务正在执行，检测已跳过")
+            self.created.append(schedule_id)
+            job = _jobs_mod.Job(mode, targets, schedule_id=schedule_id)
+            return job
+
+    _now55 = time.time()
+    _items55 = [
+        {"id": "bad55", "name": "坏任务", "enabled": True, "mode": "check",
+         "targets": [], "tag": "", "every": 60, "at": "03:30",
+         "next_run": _now55 - 10},
+        {"id": "good55", "name": "好任务", "enabled": True, "mode": "check",
+         "targets": [], "tag": "", "every": 60, "at": "03:30",
+         "next_run": _now55 - 10},
+    ]
+    _store55 = _SchedStore55(_items55)
+    _mgr_s55 = _SchedMgr55()
+    _sched55.Scheduler(_store55, _mgr_s55).tick()
+    ok("中-18 tick 单 item 抛错不饿死后续",
+       _mgr_s55.created == ["good55"]
+       and any(r[0] == "bad55" and r[1] == "fail" for r in _store55.results),
+       (_mgr_s55.created, _store55.results))
+    _store55 = _SchedStore55([dict(_items55[1], id="busy55", every=360)])
+    _sched55.Scheduler(_store55, _SchedMgr55(busy=True)).tick()
+    _retry55 = _store55.next_runs.get("busy55") or 0
+    ok("中-18 Busy 记 skip 不记 fail",
+       any(r[0] == "busy55" and r[1] == "skip" for r in _store55.results)
+       and not any(r[1] == "fail" for r in _store55.results),
+       _store55.results)
+    ok("中-18 check 忙跳过后几分钟重试（不吞整轮）",
+       _now55 < _retry55 <= _now55 + 301, _retry55 - _now55)
+    # mark_run 回写竞态守卫（真实 Store）
+    from store import Store as _Store55
+    _real55 = _Store55(os.path.join(_tmp55, "settings55.json"))
+    _item55 = _real55.save_schedule({"name": "竞态", "mode": "check",
+                                     "targets": [], "every": 60})
+    _real55.mark_result(_item55["id"], "ok", "已完成", job_id="job55")
+    _real55.mark_run(_item55["id"], "job55")
+    ok("中-18 快速结束的回写不被 mark_run 覆盖回 running",
+       _real55.get_schedule(_item55["id"])["last_status"] == "ok",
+       _real55.get_schedule(_item55["id"]))
+    _real55.mark_run(_item55["id"], "job56")
+    ok("中-18 新任务 mark_run 正常",
+       _real55.get_schedule(_item55["id"])["last_status"] == "running")
+except Exception as _e55:                                # noqa: BLE001
+    ok("中-18 调度器隔离/Busy skip/回写守卫", False, _e55)
+
+# 检测识别 stuck（高-3 至少项）+ IPAM 顺带扫描（中-8）
+try:
+    _reset53()
+    mock_router.FAKE.configs["vaultwarden/server:1.37.3"] = "sha256:" + "2" * 64
+    mock_router.FAKE.configs["vaultwarden/server:latest"] = "sha256:" + "2" * 64
+    mock_router.FAKE.tags["vaultwarden/server"] = ["1.37.3", "latest"]
+    _j55 = server.MANAGER.create("check", ["vaultwarden"])
+    wait_job(_j55.id)
+    _it55 = ((server.MANAGER.last_check() or {}).get("items") or {}).get(
+        "vaultwarden/server:1.37.3") or {}
+    ok("高-3 检测识别版本号 tag 内容等于 latest 未跟随（stuck）",
+       _it55.get("pinned") == "stuck", _it55)
+    ok("高-3 stuck 日志提示切回 latest",
+       "切回 latest" in _log53(_j55.id), _log53(_j55.id)[-300:])
+finally:
+    mock_router.FAKE.configs.pop("vaultwarden/server:1.37.3", None)
+    mock_router.FAKE.configs.pop("vaultwarden/server:latest", None)
+
+try:
+    _reset53()
+    for _c55 in mock_router.FAKE.containers:
+        if _c55["name"] == "clash":
+            _c55["state"] = "created"
+            _c55["status"] = "Created"
+    _old_members55 = list(mock_router.FAKE.networks[0].get("containers") or [])
+    mock_router.FAKE.networks[0]["containers"] = ["clash", "vaultwarden",
+                                                  "ghost-endpoint"]
+    _j55 = server.MANAGER.create("check", ["clash"])
+    wait_job(_j55.id)
+    _kinds55 = {x["kind"] for x in server.MANAGER.ipam_marks()}
+    ok("中-8 检测顺带标记卡 Created 固定 IP 容器",
+       "created_fixed_ip" in _kinds55, _kinds55)
+    ok("中-8 检测顺带比对网络成员数并标记孤儿嫌疑",
+       "network_members" in _kinds55, _kinds55)
+finally:
+    mock_router.FAKE.networks[0]["containers"] = _old_members55
+    for _x55 in list(getattr(server.MANAGER, "ipam_marks", lambda: [])()):
+        server.MANAGER.ipam_clear(mark_id=_x55["id"])
+    _reset53()
+
+# 意图生命周期集成：正常更新结束不留意图
+try:
+    _j55 = server.MANAGER.create("update", ["clash"], "2.9.0", auto=False)
+    _job55 = wait_job(_j55.id)
+    ok("高-3 正常更新完成且意图已清除",
+       _job55["ok"] is True
+       and not any(x["container"] == "clash"
+                   for x in server.MANAGER.intents()),
+       (_job55.get("message"), server.MANAGER.intents()))
+except Exception as _e55:                                # noqa: BLE001
+    ok("高-3 意图生命周期集成", False, _e55)
+shutil.rmtree(_tmp55, ignore_errors=True)
+
 
 # ---- 收尾：把还在跑的任务等完、把两个 HTTP 服务关掉再退出 ----
 # 否则守护线程会在解释器最终化时被硬杀，容易在退出阶段炸掉（CI 上实测 exit 139，

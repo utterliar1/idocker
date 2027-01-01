@@ -98,18 +98,34 @@ def restore_container(ik, job, payload, tries=3, gap=5, poll=1):
     而不是一次失败就放弃。返回 True 表示容器已确认恢复。
     """
     name = payload.get("name")
+    # IPAM 持久标记（中-8）：消失/卡 Created 是孤儿端点的产生时刻，只在当次
+    # 日志里 warn 一行，重启后就没人记得了。经 job.manager 落盘（测试桩没有
+    # manager 时跳过），概览会一直提示到人工清除为止。
+    _mgr = getattr(job, "manager", None)
     state, _live, why = _restore_state(ik, name, payload)
     if state == "ok":
         job.log("ℹ %s 还在（未消失），状态与 tag 正常（%s），无需重建"
                 % (name, why))
         return True
     if state == "bad":
+        if _mgr is not None and payload.get("ipaddr"):
+            _mgr.ipam_mark(name, "created_fixed_ip",
+                           network=payload.get("interface") or "",
+                           ip=payload.get("ipaddr") or "",
+                           context="重建核对时状态异常：%s" % why)
         job.log("❌ %s 还在，但状态异常：%s。没有重复新建（同名容器已存在），"
                 "请到爱快后台看容器日志；若卡在 Created 且配了固定 IP，"
                 "多半是 IPAM 残留占用（见 docs/ipam-endpoint-ghost.md），"
                 "可能要重启路由器或换 IP 才能清掉" % (name, why), level="error")
         return False
     p = {k: v for k, v in payload.items() if k != "id"}   # add 不需要旧 id
+    if _mgr is not None:
+        _mgr.ipam_mark(name, "disappeared",
+                       network=payload.get("interface") or "",
+                       ip=payload.get("ipaddr") or "",
+                       context="update 先删后建失败，容器消失后按快照重建；"
+                               "固定 IP 的孤儿端点可能已产生，下次重启路由器后"
+                               "确认它是否 Up")
     job.log("⚠ %s 在改镜像时消失了（爱快删掉后没建回来）→ 正在用更新前的快照重建"
             % name, level="warn")
     last_why = why
@@ -180,6 +196,7 @@ class Job(object):
         self.check_exclude = [str(n) for n in (check_exclude or []) if str(n).strip()]
         self.schedule_id = schedule_id or ""
         self.schedule_ids = [self.schedule_id] if self.schedule_id else []
+        self.manager = None          # JobManager.create 时回填（意图/IPAM 落盘用）
         self.created = time.time()
         self.finished = False
         self.ok = None
@@ -207,6 +224,11 @@ class Job(object):
         with self._cond:
             if schedule_id not in self.schedule_ids:
                 self.schedule_ids.append(schedule_id)
+
+    def schedule_ids_snapshot(self):
+        """回写调度结果时取快照：与 add_schedule_id 同锁，避免复用竞态漏回写。"""
+        with self._cond:
+            return list(self.schedule_ids)
 
     def log(self, message, level="info"):
         self.emit("log", level=level, message=str(message))
@@ -248,6 +270,17 @@ class Job(object):
             return list(self.events[idx:]), self.finished
 
 
+class _ReconcileJob(object):
+    """启动对账时给 restore_container 的日志桩（带 manager 以便写 IPAM 标记）。"""
+
+    def __init__(self, manager, say):
+        self.manager = manager
+        self._say = say
+
+    def log(self, message, level="info"):
+        self._say(str(message))
+
+
 class JobManager(object):
     def __init__(self, cfg):
         self.cfg = cfg
@@ -256,6 +289,12 @@ class JobManager(object):
         self._lock = threading.Lock()
         self._busy = None                 # 正在执行的更新任务 id（同时只允许一个）
         self._check_busy = None           # 正在执行的检测任务 id（同时只允许一个）
+        # 管理写（docker_ops）与 update 任务的共享写锁（中-9）：以计数实现，
+        # 与 _busy/_check_busy 同在 self._lock 下判定，保证「查忙 + 占位」原子。
+        # 管理写占位期间不许新建 update/check，反之亦然 —— 搬运中间态里手动
+        # 删镜像/停容器，正是把容器卡进「已删未建」的经典路径。
+        self._mgmt_writes = 0
+        self.reconcile_notes = []         # 启动对账结论，概览提示用
         self._finish_hook = None          # 任务结束回调，调度器用它回写结果
         self.data_dir = cfg.get("data_dir") or "/data"
         try:
@@ -271,6 +310,282 @@ class JobManager(object):
     def is_busy(self):
         with self._lock:
             return bool(self._busy)
+
+    def is_any_busy(self):
+        with self._lock:
+            return bool(self._busy or self._check_busy or self._mgmt_writes)
+
+    # -- 共享写锁（中-9）--------------------------------------------
+    def acquire_mgmt_write(self):
+        """管理写接口占位。update/check 在跑时拒绝并明说原因，不排队。
+
+        任务内部的写操作不走这里（它们本就持有 _busy 占位），不会死锁。
+        调用方必须在 finally 里 release_mgmt_write()。
+        """
+        with self._lock:
+            if self._busy:
+                raise BusyError("更新任务正在执行，管理写操作已拒绝 —— "
+                                "搬运中间态里删镜像/停容器会把容器卡进"
+                                "「已删未建」，请等任务跑完再试")
+            if self._check_busy:
+                raise BusyError("检测任务正在执行，管理写操作已拒绝，"
+                                "请等它跑完再试")
+            self._mgmt_writes += 1
+
+    def release_mgmt_write(self):
+        with self._lock:
+            if self._mgmt_writes > 0:
+                self._mgmt_writes -= 1
+
+    # -- 意图落盘（高-3）/ IPAM 标记（中-8）--------------------------
+    # 两者都落 /data：intents.json 存更新/搬运的阶段与重建快照（快照含 env，
+    # 文件权限 600），ipam.json 存孤儿端点嫌疑标记。进程被杀/重启后靠它们
+    # 对账与提示，而不是靠人记得日志里闪过的一行 warn。
+    def _intents_path(self):
+        return os.path.join(self.data_dir, "intents.json")
+
+    def _ipam_path(self):
+        return os.path.join(self.data_dir, "ipam.json")
+
+    @staticmethod
+    def _atomic_write_json(path, payload, mode=0o600):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except Exception:                                   # noqa: BLE001
+            pass
+        os.replace(tmp, path)
+
+    def _load_json_list(self, path, key):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            items = raw.get(key) if isinstance(raw, dict) else raw
+            return [x for x in (items or []) if isinstance(x, dict)]
+        except Exception:                                   # noqa: BLE001
+            return []
+
+    def intents(self):
+        with _persist_lock:
+            return self._load_json_list(self._intents_path(), "intents")
+
+    def _save_intents(self, items):
+        try:
+            self._atomic_write_json(self._intents_path(), {"intents": items})
+        except Exception as e:                              # noqa: BLE001
+            _warn("意图记录写入失败（%s）：%s" % (self._intents_path(), e))
+
+    def intent_begin(self, job, container, repo, from_tag, to_tag, snapshot,
+                     kind="update"):
+        """更新/搬运开始前落盘意图。同一任务同一容器只留一条。"""
+        with _persist_lock:
+            items = [x for x in self.intents()
+                     if not (x.get("job_id") == job.id
+                             and x.get("container") == container)]
+            items.append({
+                "id": "%s:%s" % (job.id, container),
+                "job_id": job.id, "container": container, "repo": repo,
+                "from_tag": from_tag, "to_tag": to_tag, "kind": kind,
+                "stage": "planned", "snapshot": dict(snapshot or {}),
+                "created": time.time(), "updated": time.time(), "note": "",
+            })
+            self._save_intents(items)
+
+    def intent_stage(self, job_id, container, stage, snapshot=None, note=None,
+                     kind=None):
+        """推进阶段；snapshot 变化时同步更新（搬运切到版本号 tag 后，
+        安全重建点就变成版本号 payload，旧 latest 记录可能已被删）。"""
+        with _persist_lock:
+            items = self.intents()
+            for x in items:
+                if x.get("job_id") == job_id and x.get("container") == container:
+                    x["stage"] = stage
+                    x["updated"] = time.time()
+                    if snapshot is not None:
+                        x["snapshot"] = dict(snapshot)
+                    if note is not None:
+                        x["note"] = str(note)[:300]
+                    if kind:
+                        x["kind"] = kind
+                    break
+            else:
+                return False
+            self._save_intents(items)
+            return True
+
+    def intent_clear(self, job_id=None, container=None, intent_id=None):
+        with _persist_lock:
+            items = self.intents()
+            keep = []
+            for x in items:
+                hit = ((intent_id and x.get("id") == intent_id)
+                       or (job_id and x.get("job_id") == job_id
+                           and (container is None
+                                or x.get("container") == container)))
+                if not hit:
+                    keep.append(x)
+            if len(keep) != len(items):
+                self._save_intents(keep)
+            return len(items) - len(keep)
+
+    def _sweep_job_intents(self, job):
+        """任务正常结束：清掉本任务的意图，只留 attention（需人工处理）。
+
+        进程被杀时走不到这里，意图原样保留给启动对账 —— 这正是落盘的意义。
+        """
+        with _persist_lock:
+            items = self.intents()
+            keep = [x for x in items
+                    if not (x.get("job_id") == job.id
+                            and not str(x.get("stage") or "").startswith("attention"))]
+            if len(keep) != len(items):
+                self._save_intents(keep)
+
+    def ipam_marks(self):
+        with _persist_lock:
+            return self._load_json_list(self._ipam_path(), "marks")
+
+    def ipam_mark(self, container, kind, network="", ip="", context=""):
+        """写/刷新一条 IPAM 嫌疑标记（同容器同类同 IP 去重计数）。"""
+        with _persist_lock:
+            items = self.ipam_marks()
+            for x in items:
+                if (x.get("container") == container and x.get("kind") == kind
+                        and x.get("ip") == ip and x.get("network") == network):
+                    x["count"] = int(x.get("count") or 1) + 1
+                    x["updated"] = time.time()
+                    if context:
+                        x["context"] = str(context)[:300]
+                    break
+            else:
+                items.append({
+                    "id": uuid.uuid4().hex[:12], "container": container,
+                    "kind": kind, "network": network, "ip": ip,
+                    "context": str(context or "")[:300], "count": 1,
+                    "created": time.time(), "updated": time.time(),
+                })
+            try:
+                self._atomic_write_json(self._ipam_path(), {"marks": items})
+            except Exception as e:                          # noqa: BLE001
+                _warn("IPAM 标记写入失败：%s" % e)
+
+    def ipam_clear(self, mark_id=None, container=None):
+        with _persist_lock:
+            items = self.ipam_marks()
+            keep = [x for x in items
+                    if not ((mark_id and x.get("id") == mark_id)
+                            or (container and x.get("container") == container))]
+            if len(keep) != len(items):
+                try:
+                    self._atomic_write_json(self._ipam_path(), {"marks": keep})
+                except Exception as e:                      # noqa: BLE001
+                    _warn("IPAM 标记写入失败：%s" % e)
+            return len(items) - len(keep)
+
+    def alerts(self):
+        """概览提示数据：意图不下发 snapshot（里面有 env）。"""
+        public_intents = []
+        for x in self.intents():
+            public_intents.append({
+                k: x.get(k) for k in
+                ("id", "job_id", "container", "repo", "from_tag", "to_tag",
+                 "kind", "stage", "note", "created", "updated")})
+        return {"intents": public_intents, "ipam": self.ipam_marks(),
+                "reconcile": list(self.reconcile_notes)}
+
+    # -- 启动对账（高-3）--------------------------------------------
+    def reconcile(self, ik, log=None, tries=3, gap=5, poll=1):
+        """进程启动后对账未完成意图。自动动作只做确定性恢复：
+
+          · 容器消失且有快照 → 按快照重建并验证 running+tag，成功清意图；
+          · 已切到目标 tag 且 running / 还没动过（planned/pulling 且仍是
+            原 tag）→ 判定已收尾，清意图并记一笔；
+          · 停在版本号 tag（搬运半途）/ 状态异常 → 只提示、保留意图，
+            不在启动时自动切回 latest（避免与调度/人工操作打架，
+            概览与检测都会提示切回，人工点一次即可）。
+        返回提示列表（同时存 self.reconcile_notes 供概览展示）。
+        """
+        say = log or (lambda m: _warn(m))
+        notes = []
+        items = self.intents()
+        if not items:
+            self.reconcile_notes = []
+            return notes
+        try:
+            live = {c.get("name"): c for c in A.get_containers(ik)}
+        except Exception as e:                              # noqa: BLE001
+            notes.append("启动对账没读到容器清单（%s），%d 条未完成意图保留，"
+                         "概览会持续提示" % (e, len(items)))
+            self.reconcile_notes = notes
+            for n in notes:
+                say(n)
+            return notes
+        for x in items:
+            name = x.get("container") or "?"
+            stage = str(x.get("stage") or "")
+            cur = live.get(name)
+            if cur is None:
+                snap = x.get("snapshot") or {}
+                if snap.get("name") and snap.get("image"):
+                    stub = _ReconcileJob(self, say)
+                    ok = restore_container(ik, stub, snap,
+                                           tries=tries, gap=gap, poll=poll)
+                    if ok:
+                        self.intent_clear(intent_id=x.get("id"))
+                        notes.append("对账：%s 在上次任务（阶段 %s）后消失，"
+                                     "已按快照重建并验证运行" % (name, stage))
+                    else:
+                        self.intent_stage(x.get("job_id"), name,
+                                          "attention:reconcile-gone",
+                                          note="启动对账重建失败，容器仍不存在")
+                        notes.append("对账：%s 不存在且快照重建失败（阶段 %s），"
+                                     "请到爱快后台手动处理" % (name, stage))
+                else:
+                    notes.append("对账：%s 不存在且意图里没有可用快照"
+                                 "（阶段 %s），请手动处理" % (name, stage))
+                continue
+            declared = _declared_tag(cur)
+            running = cur.get("state") == "running"
+            if declared == x.get("to_tag") and (running or stage.startswith("attention")):
+                if running:
+                    self.intent_clear(intent_id=x.get("id"))
+                    notes.append("对账：%s 已在目标 tag %s 且运行中，"
+                                 "上次任务实际已完成，意图已清除"
+                                 % (name, x.get("to_tag")))
+                    continue
+            if stage in ("planned", "pulling") and declared == x.get("from_tag"):
+                self.intent_clear(intent_id=x.get("id"))
+                notes.append("对账：%s 仍在原 tag %s，上次任务在改动容器前"
+                             "中断（阶段 %s），无需处理，意图已清除"
+                             % (name, x.get("from_tag"), stage))
+                continue
+            if not running:
+                if cur.get("ipaddr"):
+                    self.ipam_mark(name, "created_fixed_ip",
+                                   network=cur.get("interface") or "",
+                                   ip=cur.get("ipaddr") or "",
+                                   context="启动对账发现容器状态 %s（%s）"
+                                           % (cur.get("state"), cur.get("status")))
+                notes.append("对账：%s 状态异常（%s，声明 %s，停在阶段 %s），"
+                             "请查容器日志；卡 Created + 固定 IP 多半是 "
+                             "IPAM 残留（docs/ipam-endpoint-ghost.md）"
+                             % (name, cur.get("status") or cur.get("state"),
+                                declared or "未知", stage))
+                continue
+            # running 但 tag 对不上目标：典型是搬运停在版本号 tag
+            notes.append("对账：%s 停在 %s（目标 %s，阶段 %s），内容可能已是"
+                         "最新但不再跟随 %s —— 请在概览点「切到 latest」"
+                         "或指定版本切回" % (name, declared or "未知",
+                                             x.get("to_tag"), stage,
+                                             x.get("to_tag")))
+        self.reconcile_notes = notes
+        for n in notes:
+            say(n)
+        return notes
 
     # -- 持久化 ----------------------------------------------------
     def _load_history(self):
@@ -332,15 +647,27 @@ class JobManager(object):
     def create(self, kind, targets, tag=None, auto=False, schedule_id="", dry=None,
                check_exclude=None):
         with self._lock:
-            # 更新任务互斥：两个任务同时改容器会互相打断，也会让「验证」拿错状态
+            # 三方互斥（中-9）：update / check / 管理写同一时刻只许一方。
+            # check 与 update 并发会把搬运中间态写进 last_check/state；
+            # 管理写与 update 并发能把容器卡进「已删未建」。判定与占位
+            # 都在 self._lock 内完成，不存在「查完忙、占位前被插队」。
+            if self._mgmt_writes:
+                raise BusyError("管理写操作正在执行，本次任务已跳过，稍后再试")
             if kind == "update":
                 if self._busy:
                     raise BusyError("已有更新任务在执行，请等它跑完再试")
+                if self._check_busy:
+                    raise BusyError("检测任务正在执行，更新已跳过，"
+                                    "请等检测跑完再试")
             # 检测任务也互斥：多个标签页 / 自动检测与手动点击重叠时会重复打
-            # 爱快和加速源；而且 check 与 update 并发写 state.json 更容易撞车。
-            # 策略是「复用」而不是「拒绝」—— 前端拿到的还是同一个 job id，
-            # 照样能订阅，不会报错打断用户。
+            # 爱快和加速源。策略是「复用」而不是「拒绝」—— 前端拿到的还是
+            # 同一个 job id，照样能订阅，不会报错打断用户。
+            # 但 update 在跑时检测必须跳过（中-9）：中间态结论写进
+            # last_check 会误导概览很久。
             elif kind == "check":
+                if self._busy:
+                    raise BusyError("更新任务正在执行，检测已跳过 —— "
+                                    "避免把更新中间态写进检测结论")
                 cur = self.jobs.get(self._check_busy) if self._check_busy else None
                 if cur is not None and not cur.finished:
                     cur.add_schedule_id(schedule_id)
@@ -348,6 +675,7 @@ class JobManager(object):
 
             job = Job(kind, targets, tag, auto=auto, schedule_id=schedule_id, dry=dry,
                       check_exclude=check_exclude)
+            job.manager = self
             if kind == "update":
                 self._busy = job.id
             else:
@@ -404,6 +732,8 @@ class JobManager(object):
                     if self._check_busy == job.id:
                         self._check_busy = None
             job.finish(ok, msg)
+            if job.kind == "update":
+                self._sweep_job_intents(job)
             self._save_history(job)
             hook = self._finish_hook
             if hook:
@@ -642,6 +972,14 @@ class JobManager(object):
                         job.log("内容没有变化，但容器还挂在 %s 上 → 仍然要重启才能切到 %s"
                                 % (cur_tag, new_tag), level="warn")
 
+                # 意图落盘（高-3）：从这里开始可能发生写操作（删记录/搬运/
+                # 拉取/切换）。先把阶段与重建快照原子落盘，进程被杀/重启后
+                # 启动对账能知道停在哪一步、容器该是什么样。干跑不落盘。
+                if not dry:
+                    _snap0, _ = A.container_payload(c, insp)
+                    self.intent_begin(job, c["name"], repo, cur_tag, new_tag,
+                                      _snap0)
+
                 # ---- 预检：本地已有同名同 tag 的记录，而内容确实落后于上游 ----
                 # 爱快判断「要不要下载」只看**同名同 tag 的本地记录在不在**，不比对内容。
                 # 而它表达「我不下」的方式有两种，第二种极其坑人：
@@ -724,6 +1062,7 @@ class JobManager(object):
                             level="warn")
                     continue
 
+                self.intent_stage(job.id, c["name"], "pulling")
                 since = int(time.time())
                 already = False
                 # 拉取前先记下本地镜像的内容指纹（镜像 ID）
@@ -979,6 +1318,7 @@ class JobManager(object):
                     failures.append(c["name"])
                     continue
                 job.log("就地更新容器（docker_container.update，不删容器、配置保留）")
+                self.intent_stage(job.id, c["name"], "switching", snapshot=p_orig)
                 _upd_ok, _upd_why = self._update_container(job, ik, payload, p_orig,
                                                            new_tag)
                 if not _upd_ok:
@@ -990,6 +1330,7 @@ class JobManager(object):
                 job.step("update", "done", "更新指令已下发")
 
                 # 6. 验证
+                self.intent_stage(job.id, c["name"], "verifying")
                 job.step("verify", "running", "等待容器启动")
                 after = None
                 # 轮询几次而不是死等固定秒数：容器小的话几百毫秒就起来了，
@@ -1008,9 +1349,23 @@ class JobManager(object):
                         job.log("⚠ %s 这次切换没成功，但容器已按原配置（%s）重建，服务不受影响；"
                                 "可以稍后再点一次更新"
                                 % (c["name"], p_orig.get("image")), level="warn")
+                    else:
+                        self.intent_stage(job.id, c["name"],
+                                          "attention:container-gone",
+                                          note="更新后容器消失且快照重建失败")
                     failures.append(c["name"])
                     continue
                 if after.get("state") != "running":
+                    self.intent_stage(job.id, c["name"],
+                                      "attention:bad-state",
+                                      note="更新后状态异常：%s" % after.get("status"))
+                    if after.get("ipaddr"):
+                        self.ipam_mark(c["name"], "created_fixed_ip",
+                                       network=after.get("interface") or "",
+                                       ip=after.get("ipaddr") or "",
+                                       context="更新后状态 %s（%s）"
+                                               % (after.get("state"),
+                                                  after.get("status")))
                     job.step("verify", "failed", "状态 %s" % after.get("status"))
                     job.log("❌ %s 更新后状态异常：%s（请到爱快后台查看容器日志）"
                             % (c["name"], after.get("status")), level="error")
@@ -1145,6 +1500,7 @@ class JobManager(object):
         返回 ``(ok, message)``。
         """
         name = c["name"]
+        self.intent_stage(job.id, name, "hoist-find-version-tag", kind="hoist")
         job.log("⚠ %s 本地 %s:%s 的内容落后于上游，而爱快拒绝重新拉取"
                 "（它只按「同名同 tag 的记录在不在」判断，不比对内容）"
                 % (name, iname, new_tag), level="warn")
@@ -1173,6 +1529,7 @@ class JobManager(object):
         job.log("✓ 找到 %s:%s，内容与 %s:%s 相同（命中 %s），开始搬运"
                 % (repo, vt, repo, new_tag, vreg or upstream_src or "上游"))
 
+        self.intent_stage(job.id, name, "hoist-pull-version-tag")
         # 2. 拉这个版本号 tag（它是独立记录，爱快会真的下载）
         job.step("download", "running", "拉取 %s:%s" % (iname, vt))
         # 本地可能已经有这条记录：上一轮搬运失败留下的「下载失败」残留（id 为 0 / 内容对不上），
@@ -1244,6 +1601,7 @@ class JobManager(object):
             job.log("❌ %s 搬运前重读配置失败（%s），为避免用残缺配置重建，"
                     "搬运停下、容器保持原状" % (name, e), level="error")
             return False, "重读容器配置失败"
+        self.intent_stage(job.id, name, "hoist-switch-to-version", snapshot=p_back)
         _upd_ok, _upd_why = self._update_container(job, ik, p_vt, p_back, vt)
         if not _upd_ok:
             job.step("update", "failed", "没能临时切到 %s" % vt)
@@ -1264,6 +1622,8 @@ class JobManager(object):
                     level="error")
             return False, why
 
+        # 已切到版本号 tag：安全重建点从此是 vt payload（latest 记录马上要删）
+        self.intent_stage(job.id, name, "hoist-on-version-tag", snapshot=p_vt)
         # 4. 删掉旧的 latest 记录（此刻没有容器占用它）
         job.log("容器已临时切到 %s:%s，现在删掉本地旧的 %s 记录" % (iname, vt, new_tag))
         okd, detail = A.del_local_image(ik, repo, new_tag)
@@ -1274,8 +1634,11 @@ class JobManager(object):
                     "旧记录还在，最新内容仍无法「跟随 latest」。\n"
                     "   请到爱快后台「Docker → 本地镜像」手动删掉 %s 后重试。"
                     % (detail, iname, vt, iname), level="error")
+            self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                              note="删不掉旧 latest 记录，容器停在 %s" % vt)
             return False, "删除旧记录失败"
 
+        self.intent_stage(job.id, name, "hoist-repull-latest")
         # 5. 重新拉 latest —— 同名记录已不在，这次会真的下载
         job.step("download", "running", "重新拉取 %s:%s" % (iname, new_tag))
         since2 = int(time.time())
@@ -1293,6 +1656,8 @@ class JobManager(object):
                 job.log("❌ 重新拉取 %s:%s 失败：%s。容器现在跑 %s:%s，内容已是最新，"
                         "服务正常；latest 的旧记录已删，请重试一次更新。"
                         % (iname, new_tag, e, iname, vt), level="error")
+                self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                                  note="重新拉取 latest 失败，容器停在 %s" % vt)
                 return False, "重新拉取 latest 失败"
         done2, note2 = A.wait_for_image(ik, repo, new_tag, since2, pull_t, ctx)
         sig_lt = A.image_signature(ik, repo, new_tag)
@@ -1303,6 +1668,8 @@ class JobManager(object):
                     "内容已是最新，服务正常；latest 记录已重置，重跑一次更新即可跟上。"
                     % (iname, new_tag, pull_t, note2 if isinstance(note2, str) else "超时",
                        iname, vt), level="error")
+            self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                              note="重新拉取 latest 未完成，容器停在 %s" % vt)
             return False, "重新拉取 latest 未完成"
         if not A.same_content(sig_lt, target_cfg):
             job.step("download", "failed", "latest 落地内容与上游不一致")
@@ -1313,6 +1680,8 @@ class JobManager(object):
                     "稍后重试一次更新即可跟上 latest。"
                     % (new_tag, A.norm_digest(sig_lt)[:12] or "无内容",
                        A.norm_digest(target_cfg)[:12], iname, vt), level="error")
+            self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                              note="latest 落地内容不一致，容器停在 %s" % vt)
             return False, "latest 落地内容与上游不一致"
         job.step("download", "done", "%s:%s 已就绪" % (iname, new_tag))
 
@@ -1331,13 +1700,18 @@ class JobManager(object):
             job.log("❌ %s 切回前重读配置失败（%s）。容器继续跑 %s:%s，"
                     "内容已是最新、服务正常；稍后重试一次更新即可跟上 latest。"
                     % (name, e, iname, vt), level="error")
+            self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                              note="切回前重读配置失败，容器停在 %s" % vt)
             return False, "重读容器配置失败"
+        self.intent_stage(job.id, name, "hoist-switch-back", snapshot=p_back2)
         _upd_ok, _upd_why = self._update_container(job, ik, p_lt, p_back2, new_tag)
         if not _upd_ok:
             job.step("update", "failed", "没能切回 %s" % new_tag)
             job.step("verify", "failed", _upd_why)
             job.log("❌ %s %s。镜像内容已经是最新的了（%s:%s 与 %s 内容相同）"
                     % (name, _upd_why, iname, vt, new_tag), level="error")
+            self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                              note="没能切回 %s，容器停在 %s" % (new_tag, vt))
             return False, _upd_why
         ok_lt, why_lt = self._wait_running(ik, name, new_tag)
         if not ok_lt:
@@ -1351,6 +1725,8 @@ class JobManager(object):
                        iname, vt, new_tag,
                        "" if restored2 else "，而且重建也失败了 —— 请到爱快后台处理"),
                     level="error")
+            self.intent_stage(job.id, name, "attention:hoist-on-version-tag",
+                              note="没能切回 %s（%s）" % (new_tag, why_lt))
             return False, why_lt
 
         job.step("update", "done", "已切回 %s:%s" % (iname, new_tag))
@@ -1368,6 +1744,58 @@ class JobManager(object):
                    new_tag, iname, vt))
         return True, "已搬运到最新内容"
 
+    # -- IPAM 顺带检测（中-8）----------------------------------------
+    def _ipam_scan(self, job, ik, containers):
+        """检测时顺带查 IPAM 孤儿嫌疑：网络成员数 > 实际容器数、
+        固定 IP 容器卡 Created、状态里出现 Address already in use。
+        只标记+提示，不自动处置（清孤儿只能重建网络，见 docs）。"""
+        for c in containers:
+            status = str(c.get("status") or "")
+            if "Address already in use" in status:
+                self.ipam_mark(c.get("name") or "?", "address_in_use",
+                               network=c.get("interface") or "",
+                               ip=c.get("ipaddr") or "",
+                               context="容器状态：%s" % status)
+                job.log("⚠ %s 状态含 Address already in use（IP %s）—— "
+                        "多半是 IPAM 孤儿端点，已写持久标记，概览会持续提示；"
+                        "处置见 docs/ipam-endpoint-ghost.md"
+                        % (c.get("name"), c.get("ipaddr") or "未知"),
+                        level="warn")
+            elif c.get("state") == "created" and c.get("ipaddr"):
+                self.ipam_mark(c.get("name") or "?", "created_fixed_ip",
+                               network=c.get("interface") or "",
+                               ip=c.get("ipaddr") or "",
+                               context="检测时容器卡 Created（%s）" % status)
+                job.log("⚠ %s 卡在 Created 且配了固定 IP %s —— IPAM 孤儿"
+                        "嫌疑，已写持久标记" % (c.get("name"), c.get("ipaddr")),
+                        level="warn")
+        try:
+            res = ik.call("docker_network", "show", {"TYPE": "data"})
+            networks = (res.get("results") or {}).get("data") or []
+        except Exception as e:                              # noqa: BLE001
+            job.log("读网络清单失败（%s），本轮跳过网络成员比对" % e,
+                    level="debug")
+            return
+        for net in networks:
+            members = net.get("containers")
+            if isinstance(members, dict):
+                members = list(members.values())
+            if not isinstance(members, list):
+                continue
+            actual = [c for c in containers
+                      if (c.get("interface") or "") == (net.get("name") or "")]
+            if len(members) > len(actual):
+                self.ipam_mark("", "network_members",
+                               network=net.get("name") or "", ip="",
+                               context="网络成员 %d 个 > 实际挂该网络的容器 "
+                                       "%d 个，多出的多半是孤儿端点"
+                                       % (len(members), len(actual)))
+                job.log("⚠ 网络 %s 成员 %d 个 > 实际容器 %d 个 —— 有孤儿"
+                        "端点嫌疑，已写持久标记（处置：重建这张网络，"
+                        "见 docs/ipam-endpoint-ghost.md）"
+                        % (net.get("name"), len(members), len(actual)),
+                        level="warn")
+
     # -- 版本检测流程 ----------------------------------------------
     def _run_check(self, job, ctx):
         cfg = self.cfg
@@ -1380,6 +1808,7 @@ class JobManager(object):
         cs = A.get_containers(ik)
         local = A.LocalImages(A.get_local_images(ik))
         job.step("read", "done", "%d 个容器 / %d 个镜像" % (len(cs), len(local)))
+        self._ipam_scan(job, ik, cs)
 
         # 本次检测范围：targets 非空 = 只查选中的（定时任务选了目标时）；
         # 为空 = 全部。自动检测再叠加豁免名单（job.check_exclude，后端快照）。
@@ -1479,8 +1908,17 @@ class JobManager(object):
             item["digest"], item["registry"] = digest[:19], reg
             item["upstream_id"] = A.norm_digest(up_cfg)[:12]
             item["status"], item["basis"] = self._judge(local_sig, up_cfg, digest, key)
-            if hit.get("pinned") == "ahead":
-                item["pinned"] = "ahead"
+            if hit.get("pinned") in ("ahead", "stuck"):
+                item["pinned"] = hit["pinned"]
+            if not item["pinned"] and A.is_version_tag(tag):
+                # 本地兜底：latest 记录与当前版本号记录同内容（合并记录
+                # tag="1.37.3,latest" 也命中）→ 同样是「内容等于 latest
+                # 却没跟随」，上游 config 查不到时靠它识别。
+                _lt = local.find(repo, "latest")
+                # find 带同仓库认领回退，必须确认这条记录真的挂着 latest
+                if (_lt and A.tag_matches(_lt.get("tag"), "latest")
+                        and A.same_content(local_sig, _lt.get("id"))):
+                    item["pinned"] = "stuck"
             # 逐个镜像都记一行，并带上命中的加速源 —— 事后回看历史时，
             # 「查到的是哪个源的什么结果」比只看到一句「检测完成」有用得多。
             st = item["status"]
@@ -1506,6 +1944,12 @@ class JobManager(object):
                 job.log("⚑ %s 锁定在 %s，但 %s:latest 已更新"
                         "（可用行内「指定版本」填 latest 切回跟随）"
                         % (key, tag, repo), level="warn")
+            if item["pinned"] == "stuck":
+                job.log("⚑ %s 停在版本号 tag %s，内容与 latest 相同却没有"
+                        "跟随 latest（多半是搬运半途停下的）—— 内容虽新，"
+                        "但以后 latest 再更新它不会跟上。请切回 latest"
+                        "（概览「切到 latest」或行内「指定版本」填 latest）"
+                        % (key, tag), level="warn")
             # ⚠️ 只有「确认已是最新」才刷新基准。
             # 旧代码这里无条件覆盖，于是「有新版本」只活一个检测周期 ——
             # 下次检测拿新 digest 跟自己比当然相等，报告自我消化掉，
@@ -1523,11 +1967,16 @@ class JobManager(object):
         newer = [r["container"] for r in results
                  if r["status"] == "newer" or r.get("newer_tag")]
         pinned = [r["container"] for r in results if r.get("pinned") == "ahead"]
+        stuck = [r["container"] for r in results if r.get("pinned") == "stuck"]
         job.log("检测完成，%d 个镜像有新版%s"
                 % (len(newer), ("：" + "、".join(newer)) if newer else ""))
         if pinned:
             job.log("另有 %d 个容器锁定在固定版本 tag，latest 已更新：%s"
                     % (len(pinned), "、".join(pinned)), level="warn")
+        if stuck:
+            job.log("另有 %d 个容器停在版本号 tag、内容等于 latest 却未跟随，"
+                    "请切回 latest：%s" % (len(stuck), "、".join(stuck)),
+                    level="warn")
         return True, "已检查 %d 个镜像%s" % (
             checked, ("，跳过 %d 个豁免容器" % len(skipped_names))
             if skipped_names else "")
@@ -1574,14 +2023,17 @@ class JobManager(object):
             return tags
 
         def latest_of(repo):
+            """返回 (manifest digest, config digest)。config 用来识别
+            「停在版本号 tag、内容却等于 latest」（搬运半途的静默卡死）。"""
             with latest_lock:
                 if repo in latest_cache:
                     return latest_cache[repo]
             try:
-                val = A.remote_digest(registries, repo, "latest", None,
-                                      cfg["timeout"])[0]
+                man, up_cfg, _reg = A.remote_platform_digest(
+                    registries, repo, "latest", None, cfg["timeout"])
+                val = (man, up_cfg)
             except Exception as e:                              # noqa: BLE001
-                val = ""
+                val = ("", "")
                 with latest_lock:
                     extra_notes.append("· 查询 %s:latest 失败：%s" % (repo, e))
             with latest_lock:
@@ -1604,9 +2056,19 @@ class JobManager(object):
                 # 「锁着、但上游已经前进」这件事显式暴露出来，否则用户看到的就是
                 # 「Docker Hub 明明有新版，idocker 却说已是最新」（实测踩过）。
                 if A.is_version_tag(p["tag"]):
-                    lv = latest_of(p["repo"])
+                    lv, lv_cfg = latest_of(p["repo"])
+                    # 高-3 至少项：版本号 tag 且内容等于 latest 且未跟随 ——
+                    # 搬运失败停在版本号 tag 就是这形态，内容最新、检测说
+                    # 「已是最新」，但永远不会再跟随 latest。必须显式提示切回。
+                    # 本地 latest 记录同内容也算（上游查不到 config 时的兜底，
+                    # 由调用方用本地记录核对，见 _run_check）。
+                    # latest 清单已前进 → ahead 优先（处置同为切回，
+                    # 但文案要说清 latest 已经更新）；清单没动而内容
+                    # 相等 → stuck（纯粹的未跟随）。
                     if lv and lv != digest:
                         hit["pinned"] = "ahead"
+                    elif lv_cfg and A.same_content(p["local_sig"], lv_cfg):
+                        hit["pinned"] = "stuck"
                 # 不限于「纯版本号」：v3.4.0_xiaojv_waf 这种带后缀的也算一条版本线，
                 # 只要前缀/后缀相同就能比大小（1.37.5-alpine 与 1.37.5 不会互相误判）。
                 if A.version_shape(p["tag"]):

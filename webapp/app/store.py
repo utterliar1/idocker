@@ -334,6 +334,12 @@ class Store(object):
         with self._lock:
             for it in self.data.get("schedules") or []:
                 if it["id"] == sid:
+                    # 回写竞态守卫（中-18）：任务跑得比 mark_run 还快时，
+                    # on_job_finish 可能已把 ok/fail 写回来 —— 同一 job
+                    # 的终态不许被覆盖回 running，否则永远显示执行中。
+                    if (it.get("last_job") == job_id
+                            and it.get("last_status") in ("ok", "fail")):
+                        return True
                     it["last_run"] = time.time()
                     it["last_job"] = job_id
                     it["last_status"] = "running"
@@ -342,12 +348,14 @@ class Store(object):
                     return True
         return False
 
-    def mark_result(self, sid, status, message=""):
+    def mark_result(self, sid, status, message="", job_id=""):
         with self._lock:
             for it in self.data.get("schedules") or []:
                 if it["id"] == sid:
                     it["last_status"] = status
                     it["last_message"] = str(message or "")[:200]
+                    if job_id:
+                        it["last_job"] = job_id
                     if status == "skip":
                         it["last_run"] = time.time()
                     self._save()

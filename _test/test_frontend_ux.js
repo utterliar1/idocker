@@ -135,7 +135,8 @@ function boot(opts) {
         check: opts.check === undefined ? CHECKED : opts.check,
         history: [],
         settings: { pull_timeout: 900, schedules: [], check_exclude: opts.checkExclude || [] },
-        mirrors: ["https://docker.1ms.run"]
+        mirrors: ["https://docker.1ms.run"],
+        alerts: opts.alerts || { intents: [], ipam: [], reconcile: [] }
       }
     };
   }
@@ -669,6 +670,53 @@ function boot(opts) {
     const autoCalls = app.calls("/api/check");
     ok("页面自动检测带 auto 标记",
        autoCalls.length >= 1 && autoCalls[0].body.auto === true, autoCalls);
+  }
+
+
+  /* ============================================================ */
+  console.log("\n=== J. 第三批：stuck 提示切回 + 意图/IPAM alerts 横幅 ===");
+  {
+    const stuckCheck = {
+      checked_at: Math.floor(Date.now() / 1000) - 60,
+      at_str: "2026-10-16 16:00:00",
+      items: {
+        "metacubex/mihomo:latest": { status: "latest" },
+        "gdy666/lucky:2.27.2": { status: "latest", pinned: "stuck" },
+        "adguard/adguardhome:latest": { status: "latest" }
+      }
+    };
+    const app = boot({
+      check: stuckCheck, search: "?autorefresh=5&autocheck=0",
+      alerts: {
+        reconcile: ["对账：lucky 停在 2.27.2，请切回 latest"],
+        intents: [{ id: "j1:lucky", container: "lucky", from_tag: "latest",
+                    to_tag: "latest", stage: "attention:hoist-on-version-tag",
+                    note: "停在 <b>2.27.2</b>" }],
+        ipam: [{ id: "m1", container: "clash", kind: "disappeared",
+                 ip: "192.168.3.4", count: 2, context: "消失后重建" }]
+      }
+    });
+    await sleep(150);
+    const stat = app.el("updStat").textContent;
+    ok("stuck 不谎报全部最新，给出切到 latest",
+       /锁定在固定版本/.test(stat) && !/都已是最新/.test(stat)
+       && !app.el("btnPinToLatest").classList.contains("hidden"), stat);
+    ok("stuck 行有锁定标记与行内切回按钮",
+       /badge pin/.test(app.lastHtml("ctBody"))
+       && /ct-pin" data-name="lucky"/.test(app.lastHtml("ctBody")));
+    const banner = app.el("alertBanner");
+    ok("alerts 横幅显示对账/意图/IPAM 三类提示",
+       !banner.classList.contains("hidden")
+       && /对账：lucky/.test(banner.innerHTML)
+       && /未完成意图：lucky/.test(banner.innerHTML)
+       && /IPAM 嫌疑：clash/.test(banner.innerHTML), banner.innerHTML);
+    ok("alerts 文案转义（note 里的标签不原样进 DOM）",
+       banner.innerHTML.indexOf("<b>2.27.2</b>") < 0
+       && banner.innerHTML.indexOf("&lt;b&gt;") >= 0, banner.innerHTML);
+    ok("alerts 带清除按钮（intent/ipam 各一）",
+       /data-kind="intent" data-id="j1:lucky"/.test(banner.innerHTML)
+       && /data-kind="ipam" data-id="m1"/.test(banner.innerHTML),
+       banner.innerHTML);
   }
 
   console.log("\n----------------------------------------");
