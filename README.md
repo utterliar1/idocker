@@ -85,6 +85,22 @@ docker compose logs -f              # 看到启动横幅即成功
 第一次更新请先挑一个不关键的容器：开演练跑一遍核对请求体（挂载、环境变量、启动命令、
 IP、自启），关掉演练真跑一次，再到爱快后台核对配置无变化，然后才放开给其他容器和定时任务。
 
+### 本地构建（可选）
+
+不想拉 GHCR 镜像时，用仓库 `webapp/` 里的模板本地构建：`cp webapp/.env.example
+webapp/.env` 改好密码后，在 `webapp/` 目录 `docker compose up -d --build`。注意模板用
+命名卷 `ikuai-updater-data` 存数据（卷名刻意不改，改名等于换空卷丢数据）；从命名卷
+形态切到上面快速开始的 bind mount 形态时，先把卷里数据拷出来再切换。模板里
+`AUTH_PASS` / `IKUAI_PASS` 是必填（无默认值），没在 `.env` 设置时 compose 直接报错，
+不会用公开占位符起服务；`.env` 含明文密码，权限收 600、不入库。
+
+构建唯一需要联网的是基础镜像。拉不到 docker.io 时在 `.env` 里把 `BASE_IMAGE` 换成
+加速源前缀，如 `docker.1ms.run/library/python:3.13-alpine`（飞牛默认源
+`docker.fnnas.com` 曾返回 401 且不回退官方源）。第三方镜像站内容未经官方校验，有
+投毒风险，只在官方源确实拉不到时临时用，构建后建议核对 digest。基础镜像不钉 digest
+是刻意取舍：上游月度安全更新会让钉死的 digest 让 CI 变脆、且错过补丁；靠 CI 冒烟 +
+固定本项目版本 tag 控制风险。想钉可写 `python:3.13-alpine@sha256:<digest>`。
+
 ## 配置
 
 优先级（高 → 低）：页面上改过并存进 `/data/settings.json` 的值（`pull_timeout`、
@@ -115,7 +131,7 @@ dry_run/data_dir），损坏时隔离备份并强制演练模式启动。
 | `CONFIG_FILE` | `$DATA_DIR/config.json` | 配置覆盖文件路径 |
 | `DEBUG` | 未设 | 设任意值时把 HTTP 访问日志打到 stderr |
 | `TZ` | 镜像默认 `Asia/Shanghai` | 时区 |
-| `BASE_IMAGE` | `python:3.13-alpine` | 仅本地构建用（build arg）；拉不到 docker.io 时换加速源，风险见 [webapp/README.md](webapp/README.md) |
+| `BASE_IMAGE` | `python:3.13-alpine` | 仅本地构建用（build arg）；拉不到 docker.io 时换加速源，风险见「本地构建」 |
 
 通知渠道只从环境变量读，页面只显示「配了哪些」，完整 URL 和 token 不下发浏览器。
 
@@ -265,7 +281,8 @@ registry-cache/    可选：飞牛侧 pull-through 镜像缓存方案（见其 R
 
 `/data` 里是 `settings.json`（超时/定时任务/豁免名单）、`state.json`（digest 基准）、
 `last_check.json`、`history.json`、`audit.json`、`session.json`、`intents.json`、
-`ipam.json`。除设置与会话外都是可再生元数据，但备份升级时整目录一起备。
+`ipam.json`。除设置与会话外都是可再生元数据，但备份升级时整目录一起备。数据文件写入为 0600 +
+fsync；损坏时先隔离为 `.corrupt-<时间戳>` 再回退默认，不静默覆盖原文件。
 
 固件升级后接口可能变化，用挖掘工具重新提取：
 
