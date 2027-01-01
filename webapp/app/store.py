@@ -28,6 +28,8 @@
 import json
 import os
 import re
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -49,6 +51,72 @@ MAX_CHECK_EXCLUDE = 200        # 豁免名单上限，防手改文件/误传把 
 NOTIFY_MODES = ("off", "fail", "always")
 
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{1,2})$")
+
+
+def _say(message):
+    try:
+        sys.stderr.write("[idocker] %s\n" % message)
+        sys.stderr.flush()
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def _quarantine_corrupt(path, reason):
+    """损坏文件隔离备份：改名 .corrupt-<时间戳> 再回退默认，不静默覆盖。
+
+    settings 里有调度目标等用户配置，解析失败就整表回退默认已经够疼了，
+    再把原文件覆盖掉就连手工抢救的机会都没了。
+    """
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    dest = "%s.corrupt-%s" % (path, stamp)
+    n = 1
+    while os.path.exists(dest):
+        dest = "%s.corrupt-%s-%d" % (path, stamp, n)
+        n += 1
+    try:
+        os.replace(path, dest)
+        _say("设置文件损坏（%s），已隔离备份为 %s，回退默认设置"
+             % (reason, dest))
+        return dest
+    except Exception as e:                                    # noqa: BLE001
+        _say("设置文件损坏（%s）且隔离备份失败（%s），回退默认设置"
+             % (reason, e))
+        return ""
+
+
+def _atomic_write_json(path, payload):
+    """0600 + fsync + 不可预测 tmp 名（mkstemp 同目录）原子落盘。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory,
+                               prefix=".%s." % os.path.basename(path),
+                               suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        try:
+            os.chmod(path, 0o600)
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:                      # 目录 fsync：rename 本身也要落盘
+            dfd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except Exception:                                     # noqa: BLE001
+            pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:                                 # noqa: BLE001
+                pass
 
 
 def clamp_timeout(value, fallback=DEFAULT_PULL_TIMEOUT):
@@ -120,42 +188,55 @@ class Store(object):
         self.data = self._load()
 
     # -- 读写 ------------------------------------------------------
+    def _defaults(self):
+        return {
+            "pull_timeout": clamp_timeout(None, self.default_timeout),
+            "notify_mode": "",
+            "schedules": [],
+            "check_exclude": [],
+        }
+
     def _load(self):
-        raw = {}
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
+        except FileNotFoundError:
+            return self._defaults()
+        except Exception as e:                                # noqa: BLE001
+            _quarantine_corrupt(self.path, e)
+            return self._defaults()
+        try:
             if not isinstance(raw, dict):
-                raw = {}
-        except Exception:
-            raw = {}
-        data = {
-            "pull_timeout": clamp_timeout(raw.get("pull_timeout"), self.default_timeout),
-            # 空串 = 没在页面上设置过，跟着环境变量 NOTIFY_ON 走
-            "notify_mode": (str(raw.get("notify_mode") or "")
-                            if str(raw.get("notify_mode") or "") in NOTIFY_MODES else ""),
-            "schedules": [],
-            "check_exclude": self._normalize_names(raw.get("check_exclude")),
-        }
-        for it in raw.get("schedules") or []:
-            if isinstance(it, dict):
-                data["schedules"].append(self._normalize(it))
-        return data
+                raise ValueError("顶层不是对象")
+            schedules = raw.get("schedules") or []
+            if not isinstance(schedules, list):
+                raise ValueError("schedules 不是列表")
+            data = {
+                "pull_timeout": clamp_timeout(raw.get("pull_timeout"),
+                                              self.default_timeout),
+                # 空串 = 没在页面上设置过，跟着环境变量 NOTIFY_ON 走
+                "notify_mode": (str(raw.get("notify_mode") or "")
+                                if str(raw.get("notify_mode") or "")
+                                in NOTIFY_MODES else ""),
+                "schedules": [],
+                "check_exclude": self._normalize_names(
+                    raw.get("check_exclude")),
+            }
+            for it in schedules:
+                if isinstance(it, dict):
+                    data["schedules"].append(self._normalize(it))
+            return data
+        except Exception as e:                                # noqa: BLE001
+            # 结构损坏（手改坏了等）同样隔离原文件，不静默覆盖
+            _quarantine_corrupt(self.path, e)
+            return self._defaults()
 
     def _save(self):
         try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
+            _atomic_write_json(self.path, self.data)
             return True
-        except Exception as e:
-            try:
-                import sys
-                sys.stderr.write("[idocker] 设置写入失败（%s）：%s\n" % (self.path, e))
-                sys.stderr.flush()
-            except Exception:
-                pass
+        except Exception as e:                                # noqa: BLE001
+            _say("设置写入失败（%s）：%s" % (self.path, e))
             raise OSError("设置写入失败：%s" % e) from e
 
     @staticmethod
@@ -168,7 +249,16 @@ class Store(object):
         at = str(it.get("at") or "03:30").strip()
         if not _TIME_RE.match(at):
             at = "03:30"
-        targets = [str(t).strip() for t in (it.get("targets") or []) if str(t).strip()]
+        raw_targets = it.get("targets")
+        if not isinstance(raw_targets, (list, tuple)):
+            raw_targets = []
+        targets = [str(t).strip() for t in raw_targets if str(t).strip()]
+
+        def _ts(value):
+            try:
+                return float(value or 0)
+            except (TypeError, ValueError):
+                return 0.0
         return {
             "id": str(it.get("id") or uuid.uuid4().hex[:8]),
             "name": (str(it.get("name") or "").strip() or "未命名任务")[:40],
@@ -178,8 +268,8 @@ class Store(object):
             "tag": str(it.get("tag") or "").strip(),
             "every": every,
             "at": at,
-            "next_run": float(it.get("next_run") or 0),
-            "last_run": float(it.get("last_run") or 0),
+            "next_run": _ts(it.get("next_run")),
+            "last_run": _ts(it.get("last_run")),
             "last_status": str(it.get("last_status") or ""),
             "last_message": str(it.get("last_message") or ""),
             "last_job": str(it.get("last_job") or ""),

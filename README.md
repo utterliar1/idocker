@@ -53,6 +53,12 @@ services:
     image: ghcr.io/utterliar1/idocker:latest
     container_name: idocker
     restart: unless-stopped
+    read_only: true                 # app 只写 /data 与 /tmp
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
     ports:
       - "3001:8088"                 # 左边是对外端口
     environment:
@@ -61,7 +67,7 @@ services:
       IKUAI_PASS: "你的爱快密码"
       AUTH_USER: "admin"            # 网页登录账号（与 AUTH_PASS 必须成对设置）
       AUTH_PASS: "你的网页访问密码"  # 必须改成自己设的强密码；照抄占位符会被拒绝登录
-      PULL_TIMEOUT: "1800"          # 等镜像下载的最长秒数，大镜像给足
+      PULL_TIMEOUT: "1800"          # 等镜像下载秒数（代码兜底 900，模板默认 1800，页面设置优先）
       TZ: "Asia/Shanghai"
     volumes:
       # 写宿主机绝对路径。用 ./data 时，Docker 是按「执行 compose 的那台机器」解析的，
@@ -123,7 +129,7 @@ docker compose logs --tail 40
 | **编排** | Compose 项目列表与日志；启动、停止、重启、清理；新建项目 |
 | **定时任务** | 每 N 分钟或每天定点；只检测 / 检测到新版就更新；可指定目标容器 |
 | **执行历史** | 最近 60 次执行：成功失败、每步耗时、完整日志，可一键复制 |
-| **操作审计** | 所有手动管理动作留痕（含失败），`env`、密码类字段自动打码 |
+| **操作审计** | 手动管理动作、登录成功/失败（含爆破尝试）、登出、设置与定时任务变更、手动任务创建都留痕（含失败），`env`、密码类字段自动打码 |
 
 顶栏有「演练」开关：打开后检测/更新只打印将要发出的请求，不对路由器做任何修改，
 第一次使用建议先演练一遍核对请求体。

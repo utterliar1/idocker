@@ -8,6 +8,7 @@
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -30,6 +31,49 @@ def _warn(message):
         sys.stderr.flush()
     except Exception:                                         # noqa: BLE001
         pass
+
+
+def _quarantine_corrupt(path, reason):
+    """损坏的数据文件隔离备份：改名 .corrupt-<时间戳> 再回退默认。
+
+    history/state/last_check/intents/ipam 解析失败时旧代码直接回退空表，
+    下一次写入就把原文件覆盖了 —— 连手工抢救的机会都没有。先隔离再回退。
+    调用方须持有 _persist_lock（或处于单线程初始化阶段）。
+    """
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    dest = "%s.corrupt-%s" % (path, stamp)
+    n = 1
+    while os.path.exists(dest):
+        dest = "%s.corrupt-%s-%d" % (path, stamp, n)
+        n += 1
+    try:
+        os.replace(path, dest)
+        _warn("数据文件损坏（%s：%s），已隔离备份为 %s，回退默认"
+              % (path, reason, dest))
+        return dest
+    except Exception as e:                                    # noqa: BLE001
+        _warn("数据文件损坏（%s：%s）且隔离备份失败（%s），回退默认"
+              % (path, reason, e))
+        return ""
+
+
+def _load_json(path, expect):
+    """读 JSON 数据文件。文件不存在返回 None；损坏则隔离备份后返回 None。
+
+    ``expect`` 是期望的顶层类型（list/dict），类型不对同样按损坏处理。
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception as e:                                    # noqa: BLE001
+        _quarantine_corrupt(path, e)
+        return None
+    if not isinstance(raw, expect):
+        _quarantine_corrupt(path, "顶层不是 %s" % expect.__name__)
+        return None
+    return raw
 
 # 更新流程的六个步骤（前端按这个顺序画流程图）
 UPDATE_STEPS = [
@@ -349,25 +393,60 @@ class JobManager(object):
 
     @staticmethod
     def _atomic_write_json(path, payload, mode=0o600):
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
+        """0600 + fsync + 不可预测 tmp 名（mkstemp 同目录）原子落盘。
+
+        所有数据文件统一走这里：settings/history/state/last_check/
+        intents/ipam 含调度目标、env 快照等，一律 0600。
+        """
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory,
+                                   prefix=".%s." % os.path.basename(path),
+                                   suffix=".tmp")
         try:
-            os.chmod(tmp, mode)
-        except Exception:                                   # noqa: BLE001
-            pass
-        os.replace(tmp, path)
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            tmp = None
+            try:
+                os.chmod(path, mode)
+            except Exception:                               # noqa: BLE001
+                pass
+            try:                  # 目录 fsync：rename 本身也要落盘
+                dfd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except Exception:                               # noqa: BLE001
+                pass
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except Exception:                           # noqa: BLE001
+                    pass
 
     def _load_json_list(self, path, key):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+        with _persist_lock:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+            except FileNotFoundError:
+                return []
+            except Exception as e:                          # noqa: BLE001
+                _quarantine_corrupt(path, e)
+                return []
             items = raw.get(key) if isinstance(raw, dict) else raw
-            return [x for x in (items or []) if isinstance(x, dict)]
-        except Exception:                                   # noqa: BLE001
-            return []
+            if items is None:
+                return []
+            if not isinstance(items, list):
+                _quarantine_corrupt(path, "%s 不是列表" % key)
+                return []
+            return [x for x in items if isinstance(x, dict)]
 
     def intents(self):
         with _persist_lock:
@@ -589,11 +668,11 @@ class JobManager(object):
 
     # -- 持久化 ----------------------------------------------------
     def _load_history(self):
-        try:
-            with open(self.history_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
+        with _persist_lock:
+            raw = _load_json(self.history_path, list)
+            if raw is None:
+                return []
+            return [x for x in raw if isinstance(x, dict)]
 
     @staticmethod
     def _extract_logs(job):
@@ -636,10 +715,7 @@ class JobManager(object):
             })
             del self.history[HISTORY_LIMIT:]
             try:
-                tmp = self.history_path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.history, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, self.history_path)
+                self._atomic_write_json(self.history_path, self.history)
             except Exception as e:                            # noqa: BLE001
                 _warn("历史记录写入失败（%s）：%s" % (self.history_path, e))
 
@@ -959,6 +1035,10 @@ class JobManager(object):
                         elif _known == upstream:
                             _stale = False
                     if _stale is False and using_it:
+                        # 已确认与上游一致：last_check 的旧结论失效
+                        # （干跑不落盘、不失效任何东西）
+                        if not dry:
+                            self._invalidate_last_check(digest_key)
                         job.step("pull", "skipped", "内容未变化")
                         job.step("download", "skipped", "无需下载")
                         job.step("update", "skipped", "内容无变化，跳过重启")
@@ -2117,20 +2197,48 @@ class JobManager(object):
                        "at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                        "items": items}
             try:
-                tmp = self._last_check_path() + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, self._last_check_path())
+                self._atomic_write_json(self._last_check_path(), payload)
             except Exception as e:                            # noqa: BLE001
                 _warn("上次检测结果写入失败：%s" % e)
 
     def last_check(self):
         with _persist_lock:
-            try:
-                with open(self._last_check_path(), "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
+            raw = _load_json(self._last_check_path(), dict)
+            if raw is None:
                 return {"checked_at": 0, "at_str": "", "items": {}}
+            items = raw.get("items")
+            if items is None:
+                raw["items"] = {}
+            elif not isinstance(items, dict):
+                _quarantine_corrupt(self._last_check_path(),
+                                    "items 不是对象")
+                return {"checked_at": 0, "at_str": "", "items": {}}
+            return raw
+
+    def _invalidate_last_check(self, key):
+        """更新成功后失效 last_check 里对应 repo:tag 条目。
+
+        旧结论（newer/pinned 等）描述的是更新前的本地内容，留着会让概览
+        继续报「有新版」误导用户。选择直接删除条目而不是标记 stale：
+        前端对缺失条目已有「未检测」口径，stale 是它不认识的新状态。
+        只删目标 repo:tag —— 旧 tag 条目可能还归同镜像的其他容器用。
+        条目不存在时不写盘，避免无谓地动 checked_at 新鲜度。
+        """
+        if not key:
+            return
+        with _persist_lock:
+            data = self.last_check()
+            items = dict(data.get("items") or {})
+            if key not in items:
+                return
+            del items[key]
+            payload = {"checked_at": data.get("checked_at") or 0,
+                       "at_str": data.get("at_str") or "",
+                       "items": items}
+            try:
+                self._atomic_write_json(self._last_check_path(), payload)
+            except Exception as e:                            # noqa: BLE001
+                _warn("失效上次检测结果失败（%s）：%s" % (key, e))
 
     # -- digest 记忆 -------------------------------------------------
     def _judge(self, local_sig, up_cfg, upstream, key):
@@ -2157,14 +2265,11 @@ class JobManager(object):
 
     def _load_state(self):
         with _persist_lock:
-            try:
-                with open(self._state_path(), "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
+            return _load_json(self._state_path(), dict) or {}
 
     def _seen_digest(self, key):
-        return (self._load_state().get(key) or {}).get("digest")
+        entry = self._load_state().get(key)
+        return entry.get("digest") if isinstance(entry, dict) else None
 
     def _remember_if_known(self, key, digest, reg):
         """只有确认本地内容已等于上游时才写回基准。
@@ -2174,6 +2279,10 @@ class JobManager(object):
         退回 manifest 基准判定时会判「已最新」跳过更新，失败被自我消化。
         调用方只应在成功/确认一致的路径调用这里。
         """
+        # 本函数是各更新成功收尾（搬运成功/已是最新/切换验证通过）的
+        # 共同落点，顺带失效 last_check 旧结论；digest 为空（没取到
+        # 上游指纹但容器已切过去）时旧结论同样已过期，照样失效。
+        self._invalidate_last_check(key)
         if digest:
             self._remember_digest(key, digest, reg)
 
@@ -2185,9 +2294,6 @@ class JobManager(object):
             st[key] = {"digest": digest, "registry": reg,
                        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             try:
-                tmp = self._state_path() + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(st, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, self._state_path())
+                self._atomic_write_json(self._state_path(), st)
             except Exception as e:                            # noqa: BLE001
                 _warn("digest 记忆写入失败：%s" % e)

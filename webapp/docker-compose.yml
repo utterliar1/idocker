@@ -25,9 +25,30 @@ services:
     # 想跳过本地构建、直接用 CI 产出的官方镜像，就注释掉上面的 build:，
     # 并把下面这行换成：
     #   image: ghcr.io/utterliar1/idocker:latest
-    image: idocker:1.6.9
+    image: idocker:1.6.10
     container_name: idocker
     restart: unless-stopped
+
+    # ---------- 容器加固（低-2）----------
+    # app 只写 /data（设置/历史/审计/会话）与 /tmp，镜像里
+    # PYTHONDONTWRITEBYTECODE=1、healthcheck 只发 HTTP 不写文件，
+    # 所以根文件系统可只读；/tmp 给一块小 tmpfs 兜底临时文件。
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 资源限额取保守值：纯标准库服务常驻几十 MB，512m/1.0 足够，
+    # 又能挡住异常时把 NAS 内存/CPU 吃满。容器多（几十个）时
+    # stats 并发查询会更吃内存，可按需调大 mem_limit。
+    mem_limit: 512m
+    cpus: 1.0
+    # 基础镜像不钉 digest：python:3.13-alpine 的 digest 每月随上游
+    # 安全更新变动，钉死会让 CI 构建变脆、且错过基础镜像补丁；
+    # 取舍是接受可变 tag，靠 CI 冒烟 + 固定本项目 image 版本 tag
+    # 控制风险。想钉的人可把 BASE_IMAGE 设为 python:3.13-alpine@sha256:...
 
     # 左边是飞牛上的对外端口，冲突就改左边。
     # 注意：飞牛的 filebrowser 默认就占 8088，建议直接改成 3001 之类。
@@ -64,8 +85,9 @@ services:
       # ---------- 可选 ----------
       WEB_PORT: "8088"
       TZ: "Asia/Shanghai"
-      # 等待镜像下载的最长秒数。这只是「初始默认值」——
-      # 页面上「设置」里改过的值会存进 /data/settings.json 并优先生效。
+      # 等待镜像下载的最长秒数。口径：代码兜底默认 900，本 compose
+      # 模板默认给 1800（大镜像更宽裕）；页面上「设置」里改过的值
+      # 存进 /data/settings.json 并优先于这里（最高优先级）。
       PULL_TIMEOUT: "${PULL_TIMEOUT:-1800}"
       DRY_RUN: "0"                                   # 1 = 全程只演练不真改容器
       HTTP_TIMEOUT: "20"                             # 访问爱快接口超时

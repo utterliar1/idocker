@@ -413,6 +413,9 @@ class Fake(object):
                 return {"code": 0, "message": "Success"}
             if action in ("up", "down", "restart", "clean"):
                 self.compose_calls.append((action, param.get("id")))
+                for it in self.compose:
+                    if str(it.get("id")) == str(param.get("id")):
+                        it["status"] = "running" if action in ("up", "restart") else "stopped"
                 return {"code": 0, "message": "Success"}
         return {"code": 0, "results": {}}
 

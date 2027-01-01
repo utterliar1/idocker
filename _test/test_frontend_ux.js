@@ -719,6 +719,20 @@ function boot(opts) {
        banner.innerHTML);
   }
 
+
+  console.log("\n=== K. 第四批：autorun 需确认 + 抽屉代次/SSE/演练开关（中-15/低-10）===");
+  {
+    const app = boot({ search: "?autorun=check&autocheck=0" });
+    await sleep(900);
+    ok("中-15 ?autorun=check 不自动发起检测（需点击确认）",
+       app.calls("/api/check").length === 0, app.calls("/api/check"));
+    ok("低-10 抽屉异步代次校验存在", /drawerGen/.test(SRC));
+    ok("低-10 SSE onerror 复位 busy（不只 readyState=2）",
+       /onerror[\s\S]{0,600}busy/.test(SRC) && !/readyState === 2/.test(SRC));
+    ok("低-10 演练开关 localStorage 优先于服务端默认",
+       /ikuai_dry_run/.test(SRC) && /localStorage/.test(SRC));
+  }
+
   console.log("\n----------------------------------------");
   console.log("通过 " + PASS + " 项，失败 " + FAIL + " 项");
   process.exit(FAIL ? 1 : 0);

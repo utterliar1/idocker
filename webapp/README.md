@@ -71,6 +71,12 @@ services:
     image: ghcr.io/utterliar1/idocker:latest
     container_name: idocker
     restart: unless-stopped
+    read_only: true                 # app 只写 /data 与 /tmp
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
     ports:
       - "3001:8088"                 # 左边是对外端口，8088 常被 filebrowser 占
     environment:
@@ -79,7 +85,7 @@ services:
       IKUAI_PASS: "你的爱快密码"
       AUTH_USER: "admin"            # 网页登录账号（与 AUTH_PASS 必须成对设置）
       AUTH_PASS: "你的网页访问密码"  # 必须改成自己设的强密码；照抄占位符会被拒绝登录
-      PULL_TIMEOUT: "1800"          # 等镜像下载的最长秒数，大镜像给足
+      PULL_TIMEOUT: "1800"          # 等镜像下载秒数（代码兜底 900，模板默认 1800，页面设置优先）
       TZ: "Asia/Shanghai"
     volumes:
       # 写宿主机绝对路径。用 ./data 时，Docker 是按「执行 compose 的那台机器」解析的，
@@ -105,7 +111,10 @@ docker compose logs -f              # 看到启动横幅即成功
 
 ## 配置
 
-环境变量优先，`/data/settings.json` 里页面上改过的值优先于环境变量。
+优先级（高 → 低）：页面上改过并存进 `/data/settings.json` 的值 >
+环境变量 > 代码兜底默认。也就是说页面设置一旦改过，之后改环境变量
+不再影响该项（`pull_timeout` / `notify_mode` / 检测豁免名单如此）；
+其余配置只读环境变量。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -114,7 +123,7 @@ docker compose logs -f              # 看到启动横幅即成功
 | `AUTH_USER` / `AUTH_PASS` | — | 网页登录账号密码，必须成对设置；只设一个或密码是文档占位符时 fail-closed 拒绝一切登录。compose 里 `AUTH_PASS` 必填、无默认值 |
 | `WEB_BIND` | `0.0.0.0` | compose 端口绑定地址；反代与本服务同宿主机时可设 `127.0.0.1` 只让本机反代访问 |
 | `WEB_PORT` | `8088` | 容器内监听端口 |
-| `PULL_TIMEOUT` | `900` | 等镜像下载完成的秒数；页面设置里改过的优先 |
+| `PULL_TIMEOUT` | 代码兜底 `900`，compose/`.env` 模板默认 `1800` | 等镜像下载完成的秒数；页面设置里改过的值优先于环境变量 |
 | `HTTP_TIMEOUT` | `20` | 单次访问爱快接口的超时 |
 | `DRY_RUN` | `0` | `1` = 全程只演练，不改任何容器 |
 | `REGISTRIES` | 内置三个 | 仅兜底：优先用爱快 Docker 服务设置里配的加速源 |
@@ -238,8 +247,15 @@ Basic 失败与表单共用同一限流表。`curl` 仍可用 `-u 账号:密码`
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
+| POST | `/api/login` · `/api/logout` | 表单/JSON 登录（下发会话 cookie）/ 登出（服务端撤销会话） |
+| GET | `/api/health` | 健康检查（开了认证时未登录返回 401，也说明服务活着）；不缓存 |
 | GET | `/api/overview` | 容器（含 repo/tag、CPU、内存、上游状态）、镜像数、磁盘、最近任务与检测结果 |
 | GET | `/api/stats` | 各容器实时 CPU / 内存 / 上下行 |
+| GET | `/api/containers` | 容器列表 |
+| GET | `/api/tags?image=<repo>` | 查询镜像可用版本（爱快为空时退回加速源 tags/list） |
+| GET | `/api/history` · `/api/history/<id>` | 历史任务摘要列表 / 单条详情（含完整日志） |
+| GET | `/api/jobs/<id>` | 任务快照 |
+| GET | `/api/config` · `/api/server` | 前端可见配置（无凭据）/ Docker 服务设置 |
 | GET | `/api/containers/<name>` · `/logs?minutes=30` | 容器详情（配置 + inspect + 实时资源）/ 日志 |
 | POST | `/api/containers/action` | `{name, action}`：`start` / `stop` / `restart` / `delete` |
 | POST | `/api/containers/create` | 新建容器 |
@@ -263,7 +279,17 @@ Basic 失败与表单共用同一限流表。`curl` 仍可用 `-u 账号:密码`
 
 - **务必设强 `AUTH_PASS`**（建议 12 位以上，短密码启动会告警）：这个页面持有路由器凭据，未认证等于把路由器操作权限开放给整个局域网；compose 已把 `AUTH_PASS` / `IKUAI_PASS` 改为必填，照抄文档占位符会被 fail-closed 拒绝登录；
 - **不要直接映射到公网**；必须经反代暴露时确保反代走 HTTPS、密码足够长，反代同宿主机时可用 `WEB_BIND=127.0.0.1` 收窄端口绑定；
-- 容器以非 root（`appuser`）运行，不挂 `docker.sock`，不需要特权；日志里密码字段自动打码；
+- 容器以非 root（`appuser`）运行，不挂 `docker.sock`，不需要特权；compose 模板带
+  `read_only` + tmpfs `/tmp`、`cap_drop: ALL`、`no-new-privileges` 与资源限额
+  （512m / 1.0 CPU，app 只写 `/data` 与 `/tmp`，healthcheck 不写文件）；
+  基础镜像默认官方 `python:3.13-alpine`，第三方镜像站只作注释备选（内容未经官方
+  校验，有投毒风险）；基础镜像不钉 digest 是刻意取舍——上游月度安全更新会让
+  钉死的 digest 让 CI 变脆且错过补丁，靠 CI 冒烟 + 固定本项目版本 tag 控制风险；
+- 登录成功/失败（含 Basic 爆破尝试，记来源 IP 与用户名、绝不记密码）、登出、
+  设置变更、定时任务增删改/启停/立即执行、手动检测/更新任务创建都进审计；
+  连接治理：请求 socket 超时 30 秒（SSE 长连接除外）、并发上限 32（超限 503）、
+  表单登录尝试 60 次/分钟/IP、昂贵 GET（overview/stats/tags）3 秒短缓存且
+  写操作后立即失效；
 - 审计与通知都不下发明文凭据：`env`、密码类字段统一 `***`，webhook 的完整 URL / token 只留在容器里。
 
 ---

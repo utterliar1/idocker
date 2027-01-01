@@ -33,6 +33,7 @@ import base64
 import hashlib
 import hmac
 import html
+import inspect
 import json
 import os
 import re
@@ -56,7 +57,7 @@ import notify as N             # noqa: E402
 import scheduler as SC         # noqa: E402
 import store as S              # noqa: E402
 
-VERSION = "1.6.9"
+VERSION = "1.6.10"
 CFG = A.load_config()
 MANAGER = J.JobManager(CFG)
 # 持久化设置：页面里改的下载超时、定时任务、通知时机都落在这里（Docker 卷 /data）
@@ -73,6 +74,9 @@ def _on_job_finish(job):
 
     通知是异步的（见 notify.notify_job），webhook 那头慢或挂掉都不会拖住这里。
     """
+    # 任务结束会改变容器/检测结论：昂贵 GET 的短缓存必须失效，
+    # 否则前端收到 done 后刷新仍可能看到任务结束前的陈旧概览。
+    invalidate_get_cache()
     try:
         SCHEDULER.on_job_finish(job)
     finally:
@@ -86,6 +90,51 @@ MANAGER.set_on_finish(_on_job_finish)
 
 # 管理动作的审计流水（/data/audit.json）
 AUDIT = AU.Audit(os.path.join(CFG.get("data_dir") or "/data", "audit.json"))
+
+
+def audit_add(action, target="", detail="", ok=True, params=None, user=""):
+    """记一条审计；审计写失败只报 stderr，绝不拖垮业务请求本身。
+
+    params 的脱敏由 audit 层统一做（mask_params）；调用方仍须自律：
+    登录类事件只传用户名/IP，密码永远不进 params/detail。
+    """
+    try:
+        AUDIT.add(action, target, detail, ok=ok, params=params, user=user)
+    except Exception as e:                                  # noqa: BLE001
+        sys.stderr.write("[idocker] 审计写入失败（%s）：%s\n" % (action, e))
+
+
+# 昂贵 GET 短缓存（中-17）：/api/overview、/api/stats、/api/tags 每次都要
+# 新建爱快会话登录 + 多个接口，刷接口能把爱快登录一起打满。缓存 3 秒
+# 已认证响应体（键含完整 path+query），同键并发只放一个去取数（单飞），
+# 其余等它取完直接命中。写操作（POST 管理写/任务创建/设置变更）响应
+# 发出前、以及任务结束时整体失效，页面不会看到更新后的陈旧状态；
+# 代次号防止失效前已在取数的请求把旧结果重新塞回缓存。
+# /api/health 不缓存（探活必须真实）。单用户管理台，响应体不含凭据。
+GET_CACHE_TTL = 3.0
+GET_CACHE_MAX_KEYS = 64
+_get_cache = {}                     # key -> (过期时间戳, 响应体 bytes)
+_get_cache_locks = {}               # key -> 单飞锁
+_get_cache_lock = threading.Lock()
+_get_cache_gen = 0
+
+
+def invalidate_get_cache():
+    global _get_cache_gen
+    with _get_cache_lock:
+        _get_cache.clear()
+        _get_cache_gen += 1
+
+
+def _get_cache_lookup(key):
+    now = time.time()
+    with _get_cache_lock:
+        ent = _get_cache.get(key)
+        if ent and ent[0] > now:
+            return ent[1]
+        if ent:
+            _get_cache.pop(key, None)
+    return None
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -127,9 +176,17 @@ SESSION_TTL = 3 * 24 * 3600        # 登录状态保持 3 天（中-3：缩短�
 LOGIN_MAX_FAILS = 5                # 同一来源连续失败次数上限
 LOGIN_LOCK_SECONDS = 60            # 触发上限后锁多久
 LOGIN_FAILS_MAX_KEYS = 512         # 失败记录表最多保留多少个来源，防无界增长
+LOGIN_ATTEMPT_MAX = 60             # 表单登录尝试频率上限（同 IP 每窗口次数）
+LOGIN_ATTEMPT_WINDOW = 60          # 尝试频率窗口（秒）；成功也计数，挡脚本刷登录口
+# 注：Basic 认证是逐请求鉴权（脚本轮询会合法地高频），不套尝试频率上限，
+# 只共用失败锁定表；表单登录 60 次/分钟足够宽松（真正的爆破
+# 防线是上面的 5 次失败锁 60 秒，这里只挡脚本刷登录口本身）。
+# 反代场景下所有来源同一 IP 时该上限为全站共享，单用户管理台可接受。
 MAX_BODY_BYTES = 1 << 20           # 请求体上限 1 MiB，挡住超大 Content-Length 打满内存
 
 _login_fails = {}                  # ip -> {"n": 失败次数, "until": 解锁时间戳}
+_login_attempts = {}               # ip -> [表单登录尝试时间戳]
+_login_locked_audit = {}           # ip -> 上次「锁定期内尝试」审计时间（节流）
 _login_lock = threading.Lock()
 
 
@@ -413,6 +470,43 @@ def clear_login_fails(ip):
         _login_fails.pop(ip, None)
 
 
+def note_login_attempt(ip):
+    """表单登录尝试频率检查：窗口内超上限返回 False（不计数失败）。"""
+    now = time.time()
+    with _login_lock:
+        if ip not in _login_attempts and len(_login_attempts) >= LOGIN_FAILS_MAX_KEYS:
+            for k in [k for k, v in _login_attempts.items()
+                      if not v or v[-1] < now - LOGIN_ATTEMPT_WINDOW]:
+                _login_attempts.pop(k, None)
+            while len(_login_attempts) >= LOGIN_FAILS_MAX_KEYS:
+                _login_attempts.pop(next(iter(_login_attempts)), None)
+        hits = [t for t in _login_attempts.get(ip, [])
+                if t > now - LOGIN_ATTEMPT_WINDOW]
+        if len(hits) >= LOGIN_ATTEMPT_MAX:
+            _login_attempts[ip] = hits
+            return False
+        hits.append(now)
+        _login_attempts[ip] = hits
+        return True
+
+
+def audit_locked_login(ip, username, method):
+    """锁定期/限流期内的登录尝试也留痕，但同 IP 每分钟至多一条，
+    免得攻击者用审计 churn 把旧记录挤出审计文件。"""
+    now = time.time()
+    with _login_lock:
+        if now - _login_locked_audit.get(ip, 0) < LOGIN_LOCK_SECONDS:
+            return
+        if len(_login_locked_audit) >= LOGIN_FAILS_MAX_KEYS:
+            _login_locked_audit.clear()
+        _login_locked_audit[ip] = now
+    audit_add("auth.login.failed", username or "",
+              "锁定期/限流期内尝试登录，来源 %s（%s）" % (ip, method),
+              ok=False, params={"ip": ip, "username": username or "",
+                                "method": method, "locked": True},
+              user=username or "")
+
+
 LOGIN_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -513,6 +607,11 @@ def history_brief(h):
 class Handler(BaseHTTPRequestHandler):
     server_version = "IKuaiDockerUpdater/" + VERSION
     protocol_version = "HTTP/1.0"          # SSE 需要流式响应，1.0 更省心
+    # 请求 socket 超时（中-17）：慢速连接（slow-loris）读请求行/头/体
+    # 每步至多等 30 秒，不再无限占线程。超时只作用于 socket 读写，
+    # 管理写在服务端计算期间（拉镜像等待等）不读 socket，不受影响；
+    # SSE 长连接在 _stream_job 里单独禁用读超时（它自带 10 分钟闲置上限）。
+    timeout = 30
 
     # -- 基础工具 --------------------------------------------------
     def log_message(self, fmt, *args):
@@ -610,17 +709,26 @@ class Handler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization") or ""
         if header.startswith("Basic "):
             ip = self._client_ip()
-            if login_locked_for(ip):
-                return False
+            # 先拆出用户名供审计（只记用户名/IP，密码绝不进审计）；
+            # Basic 是逐请求鉴权，成功不逐条记（脚本轮询会刷爆审计），
+            # 失败/锁定必须记 —— 这正是爆破尝试的留痕。
+            user = ""
             try:
                 raw = base64.b64decode(header[6:], validate=True).decode("utf-8", "replace")
                 user, sep, pw = raw.partition(":")
-                if sep and _digest_eq(user, want_user) and _digest_eq(pw, want_pass):
-                    clear_login_fails(ip)
-                    return True
             except Exception:                                   # noqa: BLE001
-                pass
+                sep, pw = "", ""
+            if login_locked_for(ip):
+                audit_locked_login(ip, user, "basic")
+                return False
+            if sep and _digest_eq(user, want_user) and _digest_eq(pw, want_pass):
+                clear_login_fails(ip)
+                return True
             note_login_fail(ip)
+            audit_add("auth.login.failed", user,
+                      "Basic 认证失败，来源 %s" % ip, ok=False,
+                      params={"ip": ip, "username": user, "method": "basic"},
+                      user=user)
             return False
         return False
 
@@ -660,20 +768,30 @@ class Handler(BaseHTTPRequestHandler):
         try:
             MANAGER.acquire_mgmt_write()
         except J.BusyError as e:
-            AUDIT.add(action, target, str(e), ok=False, params=params,
+            audit_add(action, target, str(e), ok=False, params=params,
                       user=self._user())
             raise ApiError(str(e), 409)
         try:
             result = with_client(fn)
         except (D.OpError, A.IKuaiError) as e:
-            AUDIT.add(action, target, str(e), ok=False, params=params, user=self._user())
+            audit_add(action, target, str(e), ok=False, params=params,
+                      user=self._user())
+            raise
+        except Exception as e:                              # noqa: BLE001
+            # 非预期异常同样留痕再抛：管理写可能已部分生效，
+            # 「点了但 500」不能在审计里无声消失。
+            audit_add(action, target, "%s: %s" % (type(e).__name__, e),
+                      ok=False, params=params, user=self._user())
             raise
         finally:
             MANAGER.release_mgmt_write()
+            # 写操作可能已改变状态（哪怕最终报错）：昂贵 GET 缓存失效，
+            # 错误响应发出时 _send_json 还会再失效一次兜底。
+            invalidate_get_cache()
         ok, detail = True, "成功"
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bool):
             ok, detail = result
-        AUDIT.add(action, target, detail, ok=ok, params=params, user=self._user())
+        audit_add(action, target, detail, ok=ok, params=params, user=self._user())
         return result
 
     def _send_html(self, body, status=200):
@@ -747,6 +865,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _do_login_inner(self):
         ip = self._client_ip()
+        if not note_login_attempt(ip):
+            return self._login_failed(
+                ip, "登录尝试过于频繁，请稍后再试", count=False)
         left = login_locked_for(ip)
         if left:
             return self._login_failed(ip, "尝试次数过多，请 %d 秒后再试" % left, count=False)
@@ -776,6 +897,9 @@ class Handler(BaseHTTPRequestHandler):
         if (not auth_misconfigured()
                 and _digest_eq(user, want_user) and _digest_eq(pw, want_pass)):
             clear_login_fails(ip)
+            audit_add("auth.login", user, "登录成功，来源 %s" % ip, ok=True,
+                      params={"ip": ip, "username": user, "method": "form"},
+                      user=user)
             self.send_response(302)
             self._set_session_cookie(user)
             self.send_header("Location", next_url)
@@ -787,6 +911,14 @@ class Handler(BaseHTTPRequestHandler):
     def _login_failed(self, ip, message, username="", next_url="/", count=True):
         if count:
             note_login_fail(ip)
+            # 爆破尝试留痕：只记来源 IP 与尝试的用户名，绝不记密码。
+            audit_add("auth.login.failed", username or "",
+                      "登录失败，来源 %s" % ip, ok=False,
+                      params={"ip": ip, "username": username or "",
+                              "method": "form"},
+                      user=username or "")
+        else:
+            audit_locked_login(ip, username, "form")
         if self._is_json_client():
             return self._send_error_json(message, 401)
         # 表单提交：把登录页原样送回去并带上错误提示，用户名留着省得重打
@@ -797,6 +929,10 @@ class Handler(BaseHTTPRequestHandler):
         # 在 TTL 内仍可重放。撤销表落盘，重启不丢。
         token = parse_cookies(self.headers.get("Cookie")).get(COOKIE_NAME) or ""
         if token:
+            user = self._user()
+            audit_add("auth.logout", user,
+                      "登出，来源 %s" % self._client_ip(), ok=True,
+                      params={"ip": self._client_ip()}, user=user)
             try:
                 revoke_session_token(token)
             except Exception:                               # noqa: BLE001
@@ -818,13 +954,54 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _send_json(self, obj, status=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # 写操作响应发出前失效昂贵 GET 缓存：管理写/任务创建/设置变更
+        # 无论成功失败都可能已改变状态，随后页面刷新必须拿新数据。
+        # 登录/登出不改变业务状态，不失效（免得爆破尝试顺带清缓存）。
+        if getattr(self, "command", "") == "POST":
+            path = urllib.parse.urlparse(self.path).path
+            if path not in ("/api/login", "/api/logout"):
+                invalidate_get_cache()
+        self._send_json_bytes(
+            json.dumps(obj, ensure_ascii=False).encode("utf-8"), status)
+
+    def _send_json_bytes(self, body, status=200):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_cached_json(self, key, producer):
+        """昂贵 GET 短缓存：命中直接回已认证响应体；未命中单飞取数。
+
+        producer 抛异常时不缓存（错误不能被缓存 3 秒）；取数期间若有
+        写操作失效过缓存（代次变化），结果照常返回但不回填。
+        """
+        body = _get_cache_lookup(key)
+        if body is not None:
+            return self._send_json_bytes(body)
+        with _get_cache_lock:
+            lock = _get_cache_locks.setdefault(key, threading.Lock())
+            if len(_get_cache_locks) > 256:      # 防 tag 查询键无界增长
+                for k in [k for k, v in _get_cache_locks.items()
+                          if k != key and not v.locked()]:
+                    _get_cache_locks.pop(k, None)
+        with lock:
+            body = _get_cache_lookup(key)
+            if body is not None:
+                return self._send_json_bytes(body)
+            with _get_cache_lock:
+                gen = _get_cache_gen
+            body = json.dumps(producer(), ensure_ascii=False).encode("utf-8")
+            with _get_cache_lock:
+                if gen == _get_cache_gen:
+                    if len(_get_cache) >= GET_CACHE_MAX_KEYS:
+                        oldest = min(_get_cache.items(),
+                                     key=lambda kv: kv[1][0])[0]
+                        _get_cache.pop(oldest, None)
+                    _get_cache[key] = (time.time() + GET_CACHE_TTL, body)
+            return self._send_json_bytes(body)
 
     def _send_error_json(self, message, status=400):
         self._send_json({"ok": False, "error": str(message)}, status=status)
@@ -899,9 +1076,11 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/static/"):
                 return self._serve_static(path[len("/static/"):])
             if path == "/api/health":
+                # 探活不缓存：health 必须反映当下存活状态
                 return self._send_json({"ok": True, "version": VERSION, "time": now_str()})
             if path == "/api/overview":
-                return self._send_json({"ok": True, "data": self._overview()})
+                return self._send_cached_json(
+                    self.path, lambda: {"ok": True, "data": self._overview()})
             if path == "/api/containers":
                 return self._send_json({"ok": True, "data": with_client(lambda ik: A.get_containers(ik))})
 
@@ -953,8 +1132,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True,
                                         "data": with_client(lambda ik: D.server_disks(ik))})
             if path == "/api/stats":
-                return self._send_json({"ok": True,
-                                        "data": with_client(lambda ik: D.stats_all(ik))})
+                return self._send_cached_json(
+                    self.path,
+                    lambda: {"ok": True,
+                             "data": with_client(lambda ik: D.stats_all(ik))})
             if path == "/api/audit":
                 try:
                     limit = int((query.get("limit") or ["50"])[0])
@@ -971,16 +1152,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError("缺少 image 参数")
                 # 爱快那个「可用版本」接口对某些仓库恒返回空（实测 metacubex/mihomo），
                 # 空了就退回加速源的 /tags/list —— 否则弹窗里只有一句「没查到版本列表」。
-                box = {"src": "none"}
+                def _tags_obj():
+                    box = {"src": "none"}
 
-                def _tags(ik):
-                    tags, src = A.list_tags(ik, CFG, image)
-                    box["src"] = src
-                    return tags
+                    def _tags(ik):
+                        tags, src = A.list_tags(ik, CFG, image)
+                        box["src"] = src
+                        return tags
 
-                tags = with_client(_tags)
-                return self._send_json({"ok": True, "data": tags,
-                                        "source": box.get("src") or "none"})
+                    return {"ok": True, "data": with_client(_tags),
+                            "source": box.get("src") or "none"}
+
+                return self._send_cached_json(self.path, _tags_obj)
             if path == "/api/history":
                 return self._send_json({"ok": True,
                                         "data": [history_brief(h) for h in MANAGER.history]})
@@ -1048,7 +1231,19 @@ class Handler(BaseHTTPRequestHandler):
                 except J.BusyError as e:
                     # update 在跑时检测跳过并明说（中-9），不把中间态
                     # 写进检测结论。autocheck 收到 409 静默即可。
+                    if not body.get("auto"):
+                        audit_add("job.check.create", "、".join(names) or "全部容器",
+                                  str(e), ok=False,
+                                  params={"containers": names},
+                                  user=self._user())
                     raise ApiError(str(e), 409)
+                if not body.get("auto"):
+                    # 手动检测入审计；页面 autocheck（auto=True）不记，
+                    # 否则每次开页面都刷一条，真正的手动操作反而被淹没。
+                    audit_add("job.check.create", "、".join(names) or "全部容器",
+                              "手动检测任务已创建", ok=True,
+                              params={"containers": names, "job_id": job.id},
+                              user=self._user())
                 return self._send_json({"ok": True, "job_id": job.id})
             if path == "/api/update":
                 names = body.get("containers") or ([body["container"]] if body.get("container") else [])
@@ -1056,6 +1251,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not names:
                     raise ApiError("请至少选择一个容器")
                 if MANAGER.is_busy():
+                    audit_add("job.update.create", "、".join(names),
+                              "已有更新任务在执行，拒绝创建", ok=False,
+                              params={"containers": names},
+                              user=self._user())
                     raise ApiError("已有更新任务在执行，请等它跑完再试", 409)
                 # 干跑开关随本次任务下发，**不再写全局 CFG** —— 否则用户手动勾
                 # 一次干跑，此后所有定时任务都会静默变成空跑（界面还显示已完成）。
@@ -1064,7 +1263,18 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     job = MANAGER.create("update", names, tag, dry=dry)
                 except J.BusyError as e:
+                    audit_add("job.update.create", "、".join(names), str(e),
+                              ok=False,
+                              params={"containers": names, "tag": tag,
+                                      "dry_run": dry},
+                              user=self._user())
                     raise ApiError(str(e), 409)
+                audit_add("job.update.create", "、".join(names),
+                          "手动更新任务已创建%s" % ("（演练）" if dry else ""),
+                          ok=True,
+                          params={"containers": names, "tag": tag,
+                                  "dry_run": dry, "job_id": job.id},
+                          user=self._user())
                 return self._send_json({"ok": True, "job_id": job.id})
             # ---------- 管理台写操作（全部走审计）----------
             if path == "/api/containers/action":
@@ -1088,7 +1298,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not repo:
                     raise ApiError("缺少镜像名")
                 res = self._audited("image.pull", "%s:%s" % (repo, tag), body,
-                                    lambda ik: D.image_pull(ik, repo, tag))
+                                    lambda ik: self._pull_image(ik, repo, tag))
                 return self._send_json({"ok": True, "data": res})
 
             if path == "/api/images/delete":
@@ -1162,32 +1372,47 @@ class Handler(BaseHTTPRequestHandler):
                     n = MANAGER.ipam_clear(mark_id=mid)
                 else:
                     raise ApiError("kind 只能是 intent 或 ipam")
-                AUDIT.add("alerts.clear", "%s:%s" % (kind, mid),
+                audit_add("alerts.clear", "%s:%s" % (kind, mid),
                           "清除 %d 条" % n, ok=True, params=body,
                           user=self._user())
                 return self._send_json({"ok": True,
                                         "data": {"cleared": n,
                                                  "alerts": MANAGER.alerts()}})
             if path == "/api/settings":
-                if body.get("pull_timeout") is not None:
-                    CFG["pull_timeout"] = STORE.set_pull_timeout(body.get("pull_timeout"))
-                if body.get("notify_mode") is not None:
-                    try:
-                        STORE.set_notify_mode(body.get("notify_mode"))
-                    except ValueError as e:
-                        raise ApiError(str(e))
-                if body.get("check_exclude") is not None:
-                    ce = body.get("check_exclude")
-                    try:
-                        if isinstance(ce, dict):
-                            STORE.set_check_excluded(ce.get("name"),
-                                                     bool(ce.get("excluded")))
-                        elif isinstance(ce, list):
-                            STORE.set_check_exclude(ce)
-                        else:
-                            raise ApiError("check_exclude 格式不对")
-                    except ValueError as e:
-                        raise ApiError(str(e))
+                changes = {}
+                try:
+                    if body.get("pull_timeout") is not None:
+                        CFG["pull_timeout"] = STORE.set_pull_timeout(
+                            body.get("pull_timeout"))
+                        changes["pull_timeout"] = CFG["pull_timeout"]
+                    if body.get("notify_mode") is not None:
+                        try:
+                            STORE.set_notify_mode(body.get("notify_mode"))
+                        except ValueError as e:
+                            raise ApiError(str(e))
+                        changes["notify_mode"] = body.get("notify_mode")
+                    if body.get("check_exclude") is not None:
+                        ce = body.get("check_exclude")
+                        try:
+                            if isinstance(ce, dict):
+                                STORE.set_check_excluded(
+                                    ce.get("name"), bool(ce.get("excluded")))
+                            elif isinstance(ce, list):
+                                STORE.set_check_exclude(ce)
+                            else:
+                                raise ApiError("check_exclude 格式不对")
+                        except ValueError as e:
+                            raise ApiError(str(e))
+                        changes["check_exclude"] = ce
+                except ApiError as e:
+                    audit_add("settings.update", "settings", str(e),
+                              ok=False, params={"applied": changes},
+                              user=self._user())
+                    raise
+                if changes:
+                    audit_add("settings.update", "settings",
+                              "设置变更：" + "、".join(sorted(changes)),
+                              ok=True, params=changes, user=self._user())
                 return self._send_json({"ok": True, "data": self._schedules_view()})
             if path == "/api/schedules":
                 return self._send_json({"ok": True, "data": self._schedule_action(body)})
@@ -1200,6 +1425,25 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error_json(str(e), 502)
         except Exception as e:                                  # noqa: BLE001
             self._send_error_json("%s: %s" % (type(e).__name__, e), 500)
+
+    def _pull_image(self, ik, repo, tag):
+        """手动拉镜像：docker_ops.image_pull 若支持 registries 参数，
+        就把 resolve_registries 的结果传进去（tag 预检与检测同源）；
+        不支持时保持旧调用兼容。"""
+        try:
+            params = inspect.signature(D.image_pull).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts = "registries" in params or any(
+            prm.kind == inspect.Parameter.VAR_KEYWORD
+            for prm in params.values())
+        if not accepts:
+            return D.image_pull(ik, repo, tag)
+        try:
+            registries = A.resolve_registries(ik, CFG)
+        except Exception:                                   # noqa: BLE001
+            registries = list(CFG.get("registries") or [])
+        return D.image_pull(ik, repo, tag, registries=registries)
 
     # -- 设置与定时任务 ---------------------------------------------
     def _schedules_view(self):
@@ -1214,6 +1458,16 @@ class Handler(BaseHTTPRequestHandler):
     def _schedule_action(self, body):
         action = str(body.get("action") or "save").lower()
         sid = str(body.get("id") or "")
+        if action == "run":
+            return self._run_schedule_now(sid)   # 审计在 _run_schedule_now 内
+        try:
+            return self._schedule_action_inner(action, sid, body)
+        except ApiError as e:
+            audit_add("schedule." + action, sid, str(e), ok=False,
+                      params={"id": sid}, user=self._user())
+            raise
+
+    def _schedule_action_inner(self, action, sid, body):
         if action == "save":
             item = body.get("item")
             if not isinstance(item, dict):
@@ -1227,23 +1481,47 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 item["targets"] = targets
             try:
-                STORE.save_schedule(item)
+                saved = STORE.save_schedule(item)
             except ValueError as e:
                 raise ApiError(str(e))
+            saved = saved if isinstance(saved, dict) else item
+            audit_add("schedule.save",
+                      str(saved.get("id") or sid or saved.get("name") or ""),
+                      "定时任务已保存：%s" % (saved.get("name") or ""),
+                      ok=True,
+                      params={"id": saved.get("id"), "name": saved.get("name"),
+                              "mode": saved.get("mode"),
+                              "targets": saved.get("targets"),
+                              "tag": saved.get("tag"),
+                              "enabled": saved.get("enabled")},
+                      user=self._user())
         elif action == "delete":
             if not STORE.delete_schedule(sid):
                 raise ApiError("任务不存在", 404)
+            audit_add("schedule.delete", sid, "定时任务已删除", ok=True,
+                      params={"id": sid}, user=self._user())
         elif action == "toggle":
             if not STORE.toggle_schedule(sid, bool(body.get("enabled"))):
                 raise ApiError("任务不存在", 404)
-        elif action == "run":
-            return self._run_schedule_now(sid)
+            audit_add("schedule.toggle", sid,
+                      "定时任务已%s" % ("启用" if body.get("enabled") else "停用"),
+                      ok=True,
+                      params={"id": sid, "enabled": bool(body.get("enabled"))},
+                      user=self._user())
         else:
             raise ApiError("未知操作 %s" % action)
         return self._schedules_view()
 
     def _run_schedule_now(self, sid):
         """按定时任务的配置立即跑一次，不影响它原有的排期。"""
+        try:
+            return self._run_schedule_now_inner(sid)
+        except ApiError as e:
+            audit_add("schedule.run", sid, str(e), ok=False,
+                      params={"id": sid}, user=self._user())
+            raise
+
+    def _run_schedule_now_inner(self, sid):
         item = STORE.get_schedule(sid)
         if not item:
             raise ApiError("任务不存在", 404)
@@ -1260,6 +1538,12 @@ class Handler(BaseHTTPRequestHandler):
         except J.BusyError as e:
             raise ApiError(str(e), 409)
         STORE.mark_run(sid, job.id)
+        audit_add("schedule.run", sid,
+                  "定时任务立即执行：%s" % (item.get("name") or sid),
+                  ok=True,
+                  params={"id": sid, "mode": item.get("mode"),
+                          "targets": item.get("targets"), "job_id": job.id},
+                  user=self._user())
         view = self._schedules_view()
         view["job_id"] = job.id
         return view
@@ -1319,6 +1603,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- SSE -------------------------------------------------------
     def _stream_job(self, job):
+        # SSE 是长连接：禁用 Handler.timeout 的 socket 读超时，
+        # 否则 30 秒无事件就会被掐断。闲置上限由下面循环自带
+        # （约 10 分钟无事件收尾），keep-alive 每 10 秒发一次。
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            pass
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
@@ -1358,6 +1649,80 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except Exception:
                 pass
+
+
+MAX_CONCURRENT_REQUESTS = 32       # 最大并发连接（env WEB_MAX_CONCURRENT 可调）
+
+
+class LimitedThreadingHTTPServer(ThreadingHTTPServer):
+    """带并发上限的 ThreadingHTTPServer（中-17）。
+
+    超限不排队：直接回 503 + Retry-After 并关连接 —— 排队只会让
+    慢速连接把队列也占满，503 至少让客户端/反代立刻知道要退避。
+    SSE 长连接同样占一个名额（自带约 10 分钟闲置上限），32 对
+    单用户管理台绰绰有余。
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, handler_class):
+        try:
+            limit = int(os.environ.get("WEB_MAX_CONCURRENT") or 0)
+        except ValueError:
+            limit = 0
+        self._slots = threading.BoundedSemaphore(
+            limit if limit > 0 else MAX_CONCURRENT_REQUESTS)
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                # 先非阻塞排空已到达的请求数据：直接 close 带未读数据
+                # 的 socket 会发 RST，客户端可能把 503 一并丢弃。
+                request.setblocking(False)
+                try:
+                    for _ in range(16):
+                        if not request.recv(4096):
+                            break
+                except OSError:
+                    pass
+                request.settimeout(5)
+                body = json.dumps(
+                    {"ok": False, "error": "服务器繁忙（并发连接已达上限），请稍后重试"},
+                    ensure_ascii=False).encode("utf-8")
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Retry-After: 5\r\n"
+                    b"Content-Length: " + str(len(body)).encode("ascii")
+                    + b"\r\n\r\n" + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        # 慢速连接被 socket 超时掐断、客户端中途断开都是预期内的，
+        # 不刷 traceback；其余异常照常上报。
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (TimeoutError, ConnectionResetError,
+                            BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def with_client(fn):
@@ -1411,9 +1776,7 @@ def main():
         if it.get("enabled"):
             print("  ⏱ %s → %s" % (it["name"], S.describe_frequency(it)), flush=True)
 
-    ThreadingHTTPServer.allow_reuse_address = True
-    ThreadingHTTPServer.daemon_threads = True
-    srv = ThreadingHTTPServer((bind, port), Handler)
+    srv = LimitedThreadingHTTPServer((bind, port), Handler)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

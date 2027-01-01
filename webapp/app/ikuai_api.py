@@ -18,9 +18,11 @@ import json
 import os
 import re
 import ssl
+import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ACCEPT_MANIFEST = ", ".join([
@@ -100,14 +102,76 @@ def load_config():
         try:
             with open(path, "r", encoding="utf-8") as f:
                 user = json.load(f)
+            if not isinstance(user, dict):
+                raise ValueError("顶层不是 JSON 对象（%s）" % type(user).__name__)
+            if "router" in user and not isinstance(user["router"], dict):
+                raise ValueError("router 不是 JSON 对象")
             for k, v in user.items():
-                if k == "router" and isinstance(v, dict):
+                if k == "router":
                     cfg["router"].update(v)
                 else:
                     cfg[k] = v
-        except Exception:
-            pass
+        except Exception as e:                               # noqa: BLE001
+            # 低-4 fail-safe：损坏配置**绝不能**静默回默认——文件里若写着
+            # dry_run:true，静默回默认等于把演练变成真实执行。做法：
+            # ① 原文件隔离备份为 <path>.corrupt-<ts>（复制不搬走：原文件
+            #    留在原地，下次启动仍能检出损坏并继续 fail-safe；备份 0600，
+            #    配置里可能有密码）；② stderr 明说（不打印文件内容）；
+            # ③ 其余回环境/默认值，但 dry_run 强制 True，直到用户修好配置。
+            backup = _quarantine_corrupt_config(path)
+            print("⚠ 配置文件 %s 损坏（%s: %s），已隔离备份到 %s；"
+                  "本次按默认配置启动且强制 dry_run=True（演练），"
+                  "请修复或删除该文件后重启。"
+                  % (path, type(e).__name__, e, backup or "（备份失败）"),
+                  file=sys.stderr)
+            cfg["dry_run"] = True
     return cfg
+
+
+def _quarantine_corrupt_config(path):
+    """把损坏的 config.json 复制一份到 ``<path>.corrupt-<时间戳>``（0600）。
+
+    复制而非改名：原文件留在原地，下次启动仍会检出损坏、继续强制
+    dry_run，不会因为「文件没了」就悄悄恢复真实执行。备份失败返回空串，
+    调用方照样 fail-safe。绝不覆盖已有的隔离备份。
+    """
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except Exception:                                        # noqa: BLE001
+        return ""
+    # 同内容已隔离过就复用那份，别每次启动都堆一份新备份
+    try:
+        folder = os.path.dirname(os.path.abspath(path))
+        prefix = os.path.basename(path) + ".corrupt-"
+        for name in sorted(os.listdir(folder)):
+            if not name.startswith(prefix):
+                continue
+            cand = os.path.join(folder, name)
+            try:
+                with open(cand, "rb") as f:
+                    if f.read() == raw:
+                        return cand
+            except Exception:                                # noqa: BLE001
+                continue
+    except Exception:                                        # noqa: BLE001
+        pass
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    for i in range(100):
+        backup = "%s.corrupt-%s%s" % (path, stamp, "" if i == 0 else "-%d" % i)
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except Exception:                                    # noqa: BLE001
+            return ""
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            return backup
+        except Exception:                                    # noqa: BLE001
+            return ""
+    return ""
 
 
 class Ctx(object):
@@ -286,13 +350,27 @@ class IKuai(object):
 # 容器 / 镜像辅助
 # --------------------------------------------------------------------
 def split_image(image):
-    """'gdy666/lucky:latest' → ('gdy666', 'lucky', 'latest')"""
-    image = image or ""
-    tail = image.rsplit("/", 1)[-1]
+    """'gdy666/lucky:latest' → ('gdy666', 'lucky', 'latest')。
+
+    digest 固定形式（中-14）：
+    - ``repo:1.2@sha256:<hex>`` → tag 是 ``1.2``（digest 部分丢弃，
+      repo 不含 ``@digest``）；
+    - ``repo@sha256:<hex>``（无 tag）→ tag 返回 ``sha256:<hex>`` 本身。
+      选这个语义而不是空串/latest：它保留「按 digest 钉住」这一事实，
+      不会把钉住的容器误报成跟随 latest；且 registry 的 manifests 接口
+      本就接受 digest 作引用，remote_* 拿它查上游是通的。代价：它不是
+      合法 tag，**不能**拿去 docker_image install / 拼 ``repo:<tag>``
+      （container_payload 已对这种形式拼 ``repo@<digest>``）。
+    """
+    image = str(image or "").strip()
+    repo_part, at, digest = image.partition("@")
+    tail = repo_part.rsplit("/", 1)[-1]
     if ":" in tail:
-        repo, _, tag = image.rpartition(":")
+        repo, _, tag = repo_part.rpartition(":")
+    elif at and digest:
+        repo, tag = repo_part, digest
     else:
-        repo, tag = image, "latest"
+        repo, tag = repo_part, "latest"
     if "/" in repo:
         ns, _, name = repo.rpartition("/")
     else:
@@ -301,10 +379,40 @@ def split_image(image):
 
 
 def repo_of(image):
-    """去掉 tag：'ghcr.io/a/b:1' → 'ghcr.io/a/b'"""
-    image = image or ""
+    """去掉 tag 与 digest：'ghcr.io/a/b:1' → 'ghcr.io/a/b'；
+    'a/b@sha256:<hex>' / 'a/b:1@sha256:<hex>' → 'a/b'（不含 @digest）。"""
+    image = str(image or "").strip().partition("@")[0]
     tail = image.rsplit("/", 1)[-1]
     return image.rsplit(":", 1)[0] if ":" in tail else image
+
+
+# Docker Hub 的几种 host 写法：带它们仍是 Docker Hub 仓库，加速源认。
+_DOCKER_HUB_HOSTS = ("docker.io", "index.docker.io", "registry-1.docker.io")
+
+
+def registry_host_of(image):
+    """repo 带的 registry host，没有则返回空串。
+
+    按 Docker 的规则判第一段：含 ``.`` 或 ``:``（端口）、或就是
+    ``localhost``，才是 host；否则是 Docker Hub 命名空间
+    （``gdy666/lucky`` 的 gdy666 不是 host，``ghcr.io/a/b`` 的
+    ghcr.io 是，``localhost:5000/a`` 也是）。
+    """
+    repo = repo_of(image)
+    first, sep, _rest = repo.partition("/")
+    if not sep:
+        return ""
+    if "." in first or ":" in first or first == "localhost":
+        return first.lower()
+    return ""
+
+
+def has_foreign_registry_host(image):
+    """repo 是否带**非 Docker Hub** 的 registry host（ghcr.io/quay.io/
+    localhost:5000/私有 registry 等）。加速源通常只镜像 Docker Hub，
+    这类 repo 在加速源上全 404 不能定案「tag 不存在」（中-14）。"""
+    host = registry_host_of(image)
+    return bool(host) and host not in _DOCKER_HUB_HOSTS
 
 
 # 「纯版本号」tag：1.37.3 / v2.27 / 3 之类。
@@ -377,10 +485,15 @@ def container_payload(c, insp, tag=None, start=None):
         start = "yes" if c.get("state") == "running" else "no"
     repo = repo_of(c["image"])
     use_tag = (tag or "").strip() or split_image(c["image"])[2] or "latest"
+    # digest 固定（repo@sha256:...）时 split_image 的 tag 是 digest 本身，
+    # 拼回 image 必须用 @ 不能用 :，否则变成 repo:sha256:<hex> 这种
+    # 爱快认不出的东西；显式传了新 tag 时 use_tag 是普通 tag，走冒号。
+    image_ref = ("%s@%s" % (repo, use_tag) if ":" in use_tag
+                 else "%s:%s" % (repo, use_tag))
     return {
         "id": c["id"],
         "name": c["name"],
-        "image": "%s:%s" % (repo, use_tag),
+        "image": image_ref,
         "tag": use_tag,
         "interface": c.get("interface", ""),
         "ipaddr": c.get("ipaddr", ""),
@@ -759,9 +872,25 @@ def _as_list(registries):
 
 
 def _repo_path(image):
-    """'metacubex/mihomo' → 'metacubex/mihomo'；'busybox' → 'library/busybox'"""
-    image = image or ""
-    return image if "/" in image else "library/" + image
+    """把 repo 变成 registry ``/v2/<path>/...`` 里的 path（中-14）：
+
+    - ``metacubex/mihomo`` → 原样；``busybox`` → ``library/busybox``；
+    - 带 tag/digest 的先剥掉（``a/b:1`` / ``a/b@sha256:...`` → ``a/b``）；
+    - Docker Hub host 剥掉：``docker.io/library/nginx`` → ``library/nginx``，
+      ``docker.io/nginx`` → ``library/nginx``（加速源认的是这个 path）；
+    - **非 Docker Hub host 原样保留**：``ghcr.io/owner/img`` →
+      ``ghcr.io/owner/img``。有些加速源支持这种 path 形式代理 ghcr，
+      值得一试；只镜像 Docker Hub 的源会回 404——那不能定案，判定
+      层（remote_tag_exists）据此降为 unknown，而不是在这里假装
+      它是 Docker Hub 仓库去查一个同名镜像。
+    """
+    repo = repo_of(image).strip("/")
+    host = registry_host_of(repo)
+    if host in _DOCKER_HUB_HOSTS:
+        repo = repo.split("/", 1)[1] if "/" in repo else repo
+    if not repo:
+        return repo
+    return repo if "/" in repo else "library/" + repo
 
 
 # --------------------------------------------------------------------
@@ -932,6 +1061,14 @@ def remote_tag_exists(registries, image, tag, ctx=None, timeout=20):
                 mark_source_bad(reg, e)
                 unreachable.append("%s → %s" % (reg, e))
     if not_found and not unreachable:
+        if has_foreign_registry_host(image):
+            # 中-14：ghcr.io/quay.io/localhost:5000 等非 Docker Hub 仓库，
+            # 加速源通常只镜像 Docker Hub，全源 404 只说明「这些源没有」，
+            # 不能定案 tag 不存在去硬拦截拉取——降为 unknown 照常下发。
+            return "unknown", ("%s 带 registry host %s，加速源（%s）可能只镜像 "
+                               "Docker Hub，全源 404 不能定案 tag 不存在"
+                               % (image, registry_host_of(image),
+                                  "、".join(not_found)))
         return "no", "、".join(not_found)
     if not_found:
         return "unknown", ("%s 说没有，但 %s 连不上，判断不了"
@@ -994,9 +1131,15 @@ def remote_platform_digest(registries, image, tag, ctx=None, timeout=20,
 
     ``config_digest`` 取不到时返回空串（某些源只给 header 不给正文），
     此时只能退回按 manifest digest 判断 —— 调用方要能区分这两种精度。
+
+    中-14：首源 manifest 成功但 config digest 取不到时**继续试下一源**，
+    不直接拿空 config 定案（空 config 会让调用方退回粗粒度判断，
+    甚至误判落后/最新）。首个成功结果留作兜底：后面全失败也返回它，
+    而不是把已经拿到的 manifest 一起丢掉报错。
     """
     repo = _repo_path(image)
     errors = []
+    fallback = None            # (manifest, "", reg)：manifest 拿到但 config 空
     for reg in order_sources(registries):
         try:
             body, hd = _registry_get(reg, repo, "manifests/" + tag, ctx, timeout,
@@ -1008,12 +1151,19 @@ def remote_platform_digest(registries, image, tag, ctx=None, timeout=20,
             if ctx:
                 ctx.vlog("%s 命中 %s:%s（manifest %s / config %s）"
                          % (reg, repo, tag, str(man)[:19], (cfg or "-")[:19]))
-            return man, cfg, reg
+            if cfg:
+                return man, cfg, reg
+            if fallback is None:
+                fallback = (man, "", reg)
+            if ctx:
+                ctx.vlog("%s 的 config digest 取不到，继续试下一源" % reg)
         except Exception as e:                                   # noqa: BLE001
             mark_source_bad(reg, e)
             errors.append("%s → %s" % (reg, e))
             if ctx:
                 ctx.vlog("%s 失败：%s" % (reg, e))
+    if fallback is not None:
+        return fallback
     raise IKuaiError("所有加速源都查不到 %s:%s（%s）"
                      % (image, tag, "；".join(errors) if errors else "无可用源"))
 
@@ -1081,27 +1231,119 @@ def newest_tag(tags, current):
     return best_tag
 
 
+# remote_tags 分页上限：防某个源无限翻页拖住检测（中-14）。
+_TAGS_PAGE_SIZE = 200
+_TAGS_MAX_PAGES = 10
+_TAGS_MAX_TOTAL = 2000
+
+
+def _next_tags_path(headers, repo, page_tags):
+    """算下一页 tags/list 的 path；没有下一页返回空串。
+
+    优先跟随 ``Link: <...>; rel="next"``（registry 标准分页）；
+    没有 Link 但本页正好满页（== 页大小）时，用 ``last=<本页末 tag>``
+    续查（Docker Registry 的游标参数）。不满页且无 Link = 查完了。
+    """
+    link = ""
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "link":
+            link = str(v or "")
+            break
+    m = re.search(r'<([^>]+)>\s*;\s*rel="?next"?', link)
+    if m:
+        nxt = m.group(1).strip()
+        if "://" in nxt:                    # 绝对 URL → 只取 path+query
+            parsed = urllib.parse.urlparse(nxt)
+            nxt = parsed.path + (("?" + parsed.query) if parsed.query else "")
+        prefix = "/v2/%s/" % repo
+        if nxt.startswith(prefix):
+            return nxt[len(prefix):]
+        idx = nxt.find("tags/list")
+        if idx >= 0:
+            return nxt[idx:]
+        # Link 有 next 但形态认不出：退回 last 游标续查，不假装查完
+        if page_tags:
+            return "tags/list?n=%d&last=%s" % (
+                _TAGS_PAGE_SIZE,
+                urllib.parse.quote(str(page_tags[-1]), safe=""))
+        return ""
+    if len(page_tags) >= _TAGS_PAGE_SIZE and page_tags:
+        return "tags/list?n=%d&last=%s" % (
+            _TAGS_PAGE_SIZE, urllib.parse.quote(str(page_tags[-1]), safe=""))
+    return ""
+
+
+def _remote_tags_one(reg, repo, ctx, timeout):
+    """从单个源分页读 tag，返回 ``(tags, complete)``。
+
+    ``complete=False`` 表示撞到分页上限、后续页失败、或源不认游标
+    （重复回同一页）——列表可能不全，调用方应优先用别的源的完整列表，
+    都不完整时才拿最全的那份（总比没有强，但要在日志里明说）。
+    第一页就失败直接抛错（和旧行为一致，换下一源）。
+    """
+    tags, seen = [], set()
+    path = "tags/list?n=%d" % _TAGS_PAGE_SIZE
+    for _page in range(_TAGS_MAX_PAGES):
+        try:
+            body, hd = _registry_get(reg, repo, path, ctx, timeout)
+        except Exception:
+            if tags:
+                return tags, False          # 已拿到一部分：不全，但别全丢
+            raise
+        page = json.loads(body.decode("utf-8")).get("tags") or []
+        page = [str(t) for t in page if str(t).strip()]
+        fresh = [t for t in page if t not in seen]
+        for t in fresh:
+            seen.add(t)
+            tags.append(t)
+        if len(tags) >= _TAGS_MAX_TOTAL:
+            return tags[:_TAGS_MAX_TOTAL], False
+        nxt = _next_tags_path(hd, repo, page)
+        if not nxt:
+            return tags, True
+        if not fresh or nxt == path:
+            # 源不认 last/Link、原地打转：再翻也是同一页，停，标注不全
+            return tags, False
+        path = nxt
+    return tags, False                      # 撞页数上限
+
+
 def remote_tags(registries, image, ctx=None, timeout=20):
-    """直接从加速源读 tag 列表（``/v2/<repo>/tags/list``）。
+    """直接从加速源读 tag 列表（``/v2/<repo>/tags/list``），返回 ``(tags, 源)``。
 
     爱快自己那个 ``docker_image.show {TYPE:"tag"}`` 有两个毛病（实测）：
     对某些仓库**恒返回空列表**（metacubex/mihomo 就是），而且会落后一版。
     所以「指定版本」下拉框不能只依赖它。
+
+    中-14 分页：跟随 Link rel=next / last 游标，上限 10 页/2000 条。
+    只取第一页会让 tag 多的仓库漏掉 newer_tag。某源列表不完整时先试
+    下一源找完整的；都不完整才返回最全的一份（vlog 明说不全），
+    返回类型与旧版一致（``(list, reg)``），调用方不用改。
     """
     repo = _repo_path(image)
     errors = []
+    partial = None              # (tags, reg)：不完整列表兜底
     for reg in order_sources(registries):
         try:
-            body, _hd = _registry_get(reg, repo, "tags/list?n=200", ctx, timeout)
-            tags = json.loads(body.decode("utf-8")).get("tags") or []
-            tags = [str(t) for t in tags if str(t).strip()]
-            if tags:
+            tags, complete = _remote_tags_one(reg, repo, ctx, timeout)
+            if tags and complete:
                 mark_source_ok(reg)
                 return _sort_tags(tags), reg
-            errors.append("%s → 返回空列表" % reg)
+            if tags:
+                mark_source_ok(reg)
+                errors.append("%s → tag 列表不完整（%d 条）" % (reg, len(tags)))
+                if partial is None or len(tags) > len(partial[0]):
+                    partial = (tags, reg)
+            else:
+                errors.append("%s → 返回空列表" % reg)
         except Exception as e:                                   # noqa: BLE001
             mark_source_bad(reg, e)
             errors.append("%s → %s" % (reg, e))
+    if partial is not None:
+        if ctx:
+            ctx.vlog("%s 的 tag 列表可能不全（%s），已用最全的一份 %d 条"
+                     % (image, "；".join(errors), len(partial[0])))
+        return _sort_tags(partial[0]), partial[1]
     raise IKuaiError("所有加速源都读不到 %s 的 tag 列表（%s）"
                      % (image, "；".join(errors) if errors else "无可用源"))
 

@@ -54,6 +54,8 @@
     compose: [],
     audit: [],
     drawer: null,        // {name, tab, timer}
+    drawerGen: 0,        // 抽屉异步代次：旧响应不得覆盖新 tab/新容器
+    dryFromLocal: false, // 演练开关是否已有用户本地选择（localStorage）
     ctSearch: "",
     ctFilter: "all",
     histFilter: "all",
@@ -267,7 +269,12 @@
       $("footVer").textContent = ver + " · 爱快 Docker 管理台";
 
       if (!state.inited) {
-        $("dryRun").checked = !!cfg.dry_run;
+        // 演练开关语义：服务端 cfg.dry_run（env DRY_RUN）只是首次访问的
+        // 默认值；用户在页面上切换过后以 localStorage 为准，服务端值
+        // 不再覆盖（早期无条件覆盖，localStorage 持久化等于失效）。
+        // 清掉 localStorage 的 ikuai_dry_run 即恢复服务端默认。
+        // 注：开关只决定手动更新请求带的 dry_run；定时任务仍按服务端配置。
+        if (!state.dryFromLocal) $("dryRun").checked = !!cfg.dry_run;
         state.inited = true;
       }
 
@@ -817,6 +824,7 @@
 
   /* ---------------- 详情抽屉 ---------------- */
   function openDrawer(name, tab) {
+    state.drawerGen++;            // 换容器：此前所有在途响应作废
     state.drawer = { name: name, tab: tab || "info", timer: null };
     $("drawer").classList.remove("hidden");
     $("drawerTitle").textContent = name;
@@ -831,6 +839,7 @@
   }
 
   function closeDrawer() {
+    state.drawerGen++;            // 关闭后在途响应不得再写已隐藏的抽屉
     if (state.drawer && state.drawer.timer) clearInterval(state.drawer.timer);
     state.drawer = null;
     $("drawer").classList.add("hidden");
@@ -848,28 +857,38 @@
   function loadDrawer(quiet) {
     var d = state.drawer;
     if (!d) return;
+    // 代次校验：快速切 tab/容器时旧请求可能后到，回来先核对代次与
+    // 捕获的 tab，不符直接丢弃，不覆盖新内容（低-10）。
+    var gen = ++state.drawerGen;
+    var tab = d.tab;
+    function stale() {
+      return gen !== state.drawerGen || state.drawer !== d || d.tab !== tab;
+    }
     if (!quiet) $("drawerBody").innerHTML = '<div class="empty">加载中…</div>';
-    if (d.tab === "logs") {
+    if (tab === "logs") {
       api("/api/containers/" + encodeURIComponent(d.name) + "/logs?minutes=30")
         .then(function (j) {
+          if (stale()) return;
           var lines = j.data || [];
           $("drawerBody").innerHTML = lines.length
             ? '<pre class="logs">' + esc(lines.join("\n")) + '</pre>'
             : '<div class="empty">最近 30 分钟没有日志输出</div>';
         })
         .catch(function (e) {
+          if (stale()) return;
           $("drawerBody").innerHTML = '<div class="empty">日志读取失败：' + esc(e.message) + '</div>';
         });
       return;
     }
     api("/api/containers/" + encodeURIComponent(d.name))
       .then(function (j) {
+        if (stale()) return;
         var v = j.data || {};
         var c = v.container || {};
         var st = v.stats || {};
         var insp = v.inspect || {};
         $("drawerSub").textContent = imgLabel(c) + " · " + (c.status || "");
-        if (d.tab === "config") {
+        if (tab === "config") {
           $("drawerBody").innerHTML =
             '<div class="kv">' +
             kv("镜像", imgLabel(c)) +
@@ -912,6 +931,7 @@
         });
       })
       .catch(function (e) {
+        if (stale()) return;
         $("drawerBody").innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
       });
   }
@@ -1143,8 +1163,8 @@
         appendLog({ ts: Date.now() / 1000, level: d.ok ? "ok" : "error",
                     message: (d.ok ? "✅ " : "❌ ") + (d.message || "") });
       }
+      state.source = null;      // 先摘引用，close 触发的 onerror 不再误报
       es.close();
-      state.source = null;
       state.busy = false;
       setDetecting(false);
       loadHistory();
@@ -1155,12 +1175,24 @@
     });
 
     es.onerror = function () {
-      if (es.readyState === 2) {
-        state.source = null;
-        state.busy = false;
-        setDetecting(false);
-        scheduleAuto();
+      // 不只 readyState=2（已关闭）才复位：连接假死/反复重连中
+      // （readyState=0）同样复位 busy，否则界面长期卡在「执行中」。
+      // 代价是放弃 EventSource 自动重连 —— 任务可能仍在服务端执行，
+      // 明确提示刷新查看，而不是假装它结束了。旧连接的 error
+      // （已被新连接/done 取代）直接忽略。
+      if (state.source !== es) return;
+      state.source = null;
+      try { es.close(); } catch (e) {}
+      state.busy = false;
+      setDetecting(false);
+      scheduleAuto();
+      if (!silent) {
+        appendLog({ ts: Date.now() / 1000, level: "warn",
+                    message: "与任务的实时连接已断开，界面已复位；" +
+                             "任务可能仍在服务端执行，刷新页面可查看结果。" });
       }
+      toast("实时连接已断开，界面已复位；任务可能仍在执行，刷新页面查看结果",
+            "warn", 7000);
     };
   }
 
@@ -2082,6 +2114,7 @@
     renderContainers();
   });
   $("dryRun").addEventListener("change", function () {
+    state.dryFromLocal = true;    // 用户已做选择，此后服务端默认不再覆盖
     try { localStorage.setItem("ikuai_dry_run", this.checked ? "1" : "0"); } catch (e) {}
     applySettings(null);
   });
@@ -2328,20 +2361,48 @@
   })();
 
   try {
-    if (localStorage.getItem("ikuai_dry_run") === "1") $("dryRun").checked = true;
+    // 存过 "0" 同样是用户选择（明确关演练），不能只认 "1"，
+    // 否则服务端 cfg.dry_run=1 时每次刷新都被重新打开。
+    var dryStored = localStorage.getItem("ikuai_dry_run");
+    if (dryStored === "1" || dryStored === "0") {
+      state.dryFromLocal = true;
+      $("dryRun").checked = dryStored === "1";
+    }
     if (localStorage.getItem("ikuai_show_debug") === "1") $("showDebug").checked = true;
     if (localStorage.getItem("ikuai_auto_refresh") === "0") state.auto = false;
   } catch (e) {}
 
   function autorun() {
+    // ?autorun= 链接打开即自动发起任务等于类 CSRF（别人发个链接，
+    // 管理员点开就跑）：一律先弹确认框，用户点了才执行（中-15）。
+    // update 仍只接受 dry=1 的演练形态，且确认后还会走 startUpdate
+    // 自带的更新确认框（双重确认，链接触发场景值得）。
     var q = location.search;
-    if (/[?&]autorun=check/.test(q)) { setTimeout(startCheck, 600); return; }
+    if (/[?&]autorun=check/.test(q)) {
+      confirmBox({
+        title: "链接请求执行版本检测",
+        html: '<p class="cfm-lead">这个链接要求打开页面就检测所有容器的' +
+              '上游版本。检测只读，不会修改容器。</p>' +
+              '<p class="cfm-note">不是你自己发的链接就点「取消」。</p>',
+        okText: "开始检测", danger: false
+      }).then(function (yes) { if (yes) startCheck(); });
+      return;
+    }
     if (/[?&]autorun=update/.test(q) && /[?&]dry=1/.test(q)) {
       var m = /[?&]container=([^&]+)/.exec(q);
       var names = m ? [decodeURIComponent(m[1])] : [];
       if (!names.length) return;
-      $("dryRun").checked = true;
-      setTimeout(function () { startUpdate(names); }, 600);
+      confirmBox({
+        title: "链接请求演练更新",
+        html: '<p class="cfm-lead">这个链接要求演练更新 <b>' +
+              esc(names.join("、")) + '</b>（只走流程，不真改容器）。</p>' +
+              '<p class="cfm-note">不是你自己发的链接就点「取消」。</p>',
+        okText: "继续", danger: false
+      }).then(function (yes) {
+        if (!yes) return;
+        $("dryRun").checked = true;
+        startUpdate(names);
+      });
     }
   }
 

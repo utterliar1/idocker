@@ -801,7 +801,7 @@ server._login_fails.clear()
 print("\n=== 24. 写盘失败不再静默吞掉 ===")
 import io as _io                                            # noqa: E402
 _real_state_path = server.MANAGER._state_path
-server.MANAGER._state_path = lambda: os.path.join(DATA, "no_such_dir", "state.json")
+server.MANAGER._state_path = lambda: os.path.join(DATA, "settings.json", "state.json")
 _buf = _io.StringIO()
 _old_err = sys.stderr
 sys.stderr = _buf
@@ -1305,6 +1305,7 @@ ok("列表按版本号倒序（新的在前）",
 ok("语义 tag 仍保留在列表里", "latest" in _tags36 and "alpha-git" in _tags36, _tags36)
 
 mock_router.FAKE.ikuai_tags = ["latest", "1.0"]
+getattr(server, "invalidate_get_cache", lambda: None)()   # 中-17 昂贵 GET 有 3 秒缓存，改 mock 后先失效
 d, _ = req("/api/tags?image=" + urllib.parse.quote("metacubex/mihomo"))
 ok("爱快有列表时优先用它并标明来源", d.get("source") == "ikuai", d.get("source"))
 mock_router.FAKE.ikuai_tags = ["latest", "1.7.2", "1.8.0"]
@@ -2896,6 +2897,264 @@ try:
 except Exception as _e55:                                # noqa: BLE001
     ok("高-3 意图生命周期集成", False, _e55)
 shutil.rmtree(_tmp55, ignore_errors=True)
+
+
+print("\n=== 56. 第四批：加固与维护（中-4/13/14/16/17、低-2/4/8）===")
+import audit as _AU56                                     # noqa: E402
+import notify as _N56                                     # noqa: E402
+import docker_ops as _D56                                 # noqa: E402
+import store as _S56                                      # noqa: E402
+_tmp56 = tempfile.mkdtemp(prefix="ikuai-batch4-")
+
+# 中-4 审计脱敏：敏感键、深嵌套、env 三形态、URL 凭据
+_deep56 = {"a": {"b": {"c": {"d": {"e": {"authorization": "Bearer abc123",
+                                          "pwd": "p1", "session_id": "s1"}}}}}}
+_m56 = _AU56.mask_params(_deep56)
+_s56 = json.dumps(_m56)
+ok("中-4 深嵌套敏感键打码（深度不限）",
+   "abc123" not in _s56 and "p1" not in _s56 and "s1" not in _s56, _s56)
+_m56 = _AU56.mask_params({"env": ["A=1", "TOKEN=x"], "environment": {"B": "2"},
+                          "envs": "C=3,D=4"})
+_s56 = json.dumps(_m56)
+ok("中-4 env list/dict/str 三形态打码保留键名",
+   all(v not in _s56 for v in ('"A=1"', "TOKEN=x", '"2"', "C=3"))
+   and "A=***" in _s56 and "C=***" in _s56, _s56)
+_m56 = _AU56.mask_params({"url": "https://user:secretpw@host/x?token=tok123&ok=1"})
+ok("中-4 URL 凭据与敏感 query 打码",
+   "secretpw" not in _m56["url"] and "tok123" not in _m56["url"]
+   and "ok=1" in _m56["url"], _m56)
+_cyc56 = {"name": "x"}
+_cyc56["self"] = _cyc56
+try:
+    _s56 = json.dumps(_AU56.mask_params(_cyc56))
+    ok("中-4 循环引用不爆栈不原样返回", "self" in _s56, _s56[:80])
+except Exception as _e56:                                # noqa: BLE001
+    ok("中-4 循环引用不爆栈不原样返回", False, _e56)
+
+# 中-4 审计落盘：detail/target 脱敏、0600、损坏隔离
+_ap56 = os.path.join(_tmp56, "audit.json")
+_au56 = _AU56.Audit(_ap56)
+_au56.add("image.pull", "https://u:pw123@h/i", "token=tok999 失败",
+          params={"credential": "c123"})
+_raw56 = open(_ap56, encoding="utf-8").read()
+ok("中-4 detail/target/params 入库脱敏",
+   all(v not in _raw56 for v in ("pw123", "tok999", "c123")), _raw56[:200])
+ok("低-4 审计文件 0600", (os.stat(_ap56).st_mode & 0o777) == 0o600,
+   oct(os.stat(_ap56).st_mode & 0o777))
+open(_ap56, "w").write("{损坏")
+_au56b = _AU56.Audit(_ap56)
+_rows56 = _au56b.recent()
+_corrupt56 = [f for f in os.listdir(_tmp56) if ".corrupt-" in f]
+ok("低-4 损坏审计隔离备份再回退", _rows56 == [] and len(_corrupt56) == 1,
+   (_rows56, _corrupt56))
+
+# 中-16 通知：scheme 拒绝、跨 host 剥 token、异常脱敏
+_old_env56 = {k: os.environ.get(k) for k in
+              ("NOTIFY_WEBHOOK_URL", "NOTIFY_WEBHOOK_TOKEN",
+               "NOTIFY_PUSHPLUS_TOKEN")}
+try:
+    os.environ["NOTIFY_WEBHOOK_URL"] = "file:///etc/passwd"
+    os.environ.pop("NOTIFY_PUSHPLUS_TOKEN", None)
+    _r56 = _N56.send("t", "x")
+    ok("中-16 webhook 非 http/https scheme 拒绝",
+       _r56 and _r56[0][1] is False, _r56)
+    os.environ["NOTIFY_WEBHOOK_URL"] = "https://u:pw123@127.0.0.1:1/hook?token=tok999"
+    _r56 = _N56.send("t", "x")
+    ok("中-16 通知异常字符串脱敏 URL 凭据",
+       _r56 and "pw123" not in _r56[0][2] and "tok999" not in _r56[0][2], _r56)
+finally:
+    for _k56, _v56 in _old_env56.items():
+        if _v56 is None:
+            os.environ.pop(_k56, None)
+        else:
+            os.environ[_k56] = _v56
+_h56 = getattr(_N56, "_StripTokenRedirectHandler", None)
+_h56 = _h56() if _h56 else None
+_req56 = urllib.request.Request("https://a.example/hook", data=b"{}",
+                               headers={"X-Notify-Token": "sekret"})
+_new56 = _h56.redirect_request(_req56, None, 302, "Found", {},
+                              "https://b.example/hook") if _h56 else _req56
+_hdrs56 = {k.lower(): v for k, v in
+           list(_new56.headers.items()) + list(_new56.unredirected_hdrs.items())}
+ok("中-16 跨 host 重定向剥离 X-Notify-Token",
+   "x-notify-token" not in _hdrs56, _hdrs56)
+_req56 = urllib.request.Request("https://a.example/hook", data=b"{}",
+                               headers={"X-Notify-Token": "sekret"})
+_new56 = _h56.redirect_request(_req56, None, 302, "Found", {},
+                              "https://a.example/other") if _h56 else _req56
+_hdrs56 = {k.lower(): v for k, v in
+           list(_new56.headers.items()) + list(_new56.unredirected_hdrs.items())}
+ok("中-16 同 host 重定向保留 token", _hdrs56.get("x-notify-token") == "sekret",
+   _hdrs56)
+
+# 低-4 store 损坏隔离 + 0600
+_sp56 = os.path.join(_tmp56, "settings.json")
+open(_sp56, "w").write("not json")
+_st56 = _S56.Store(_sp56)
+_corrupt56 = [f for f in os.listdir(_tmp56) if f.startswith("settings.json.corrupt-")]
+ok("低-4 损坏 settings 隔离备份回退默认",
+   len(_corrupt56) == 1 and _st56.get_pull_timeout() > 0, _corrupt56)
+_st56.set_pull_timeout(1234)
+ok("低-4 settings 写 0600", (os.stat(_sp56).st_mode & 0o777) == 0o600,
+   oct(os.stat(_sp56).st_mode & 0o777))
+
+# 低-4 load_config 损坏 fail-safe：dry_run 强制开
+_cp56 = os.path.join(_tmp56, "config.json")
+open(_cp56, "w").write("{bad")
+_old_cfg56 = os.environ.get("CONFIG_FILE")
+try:
+    # load_config 的路径来源以实现为准：优先 CONFIG_FILE，其次 DATA_DIR
+    os.environ["CONFIG_FILE"] = _cp56
+    _cfg56 = A.load_config()
+finally:
+    if _old_cfg56 is None:
+        os.environ.pop("CONFIG_FILE", None)
+    else:
+        os.environ["CONFIG_FILE"] = _old_cfg56
+ok("低-4 config 损坏强制 dry_run（不静默变真实执行）",
+   _cfg56.get("dry_run") is True, _cfg56.get("dry_run"))
+
+# 低-4 更新成功失效 last_check 条目
+server.MANAGER._save_last_check([{"image": "demo/app:1.0", "status": "newer"}])
+getattr(server.MANAGER, "_invalidate_last_check", lambda k: None)("demo/app:1.0")
+ok("低-4 last_check 条目可失效",
+   "demo/app:1.0" not in (server.MANAGER.last_check().get("items") or {}),
+   server.MANAGER.last_check())
+
+# 中-13 wait_state stopped 不接受 gone
+class _FakeIk56(object):
+    def __init__(self, containers):
+        self.containers = containers
+        self.calls = []
+    def call(self, func, action, param=None):
+        self.calls.append((func, action, param or {}))
+        if func == "docker_container" and action == "show":
+            return {"results": {"data": list(self.containers)}}
+        return {"results": {}}
+_ok56, _st56s = _D56.wait_state(_FakeIk56([]), "ghost", "stopped", timeout=0)
+ok("中-13 wait_state stopped 不接受 gone",
+   _ok56 is False and _st56s == "gone", (_ok56, _st56s))
+
+# 中-13 compose_action 未确认不假报成功
+class _FakeCompose56(object):
+    def call(self, func, action, param=None):
+        if func == "docker_compose" and action == "show":
+            return {"results": {"data": [{"id": "1", "tagname": "lab",
+                                          "status": "stopped"}]}}
+        return {"results": {}}
+try:
+    _ok56, _msg56 = _D56.compose_action(_FakeCompose56(), "1", "up", timeout=0)
+except TypeError:
+    _ok56, _msg56 = True, "旧签名无回读"
+ok("中-13 compose up 未回读确认不假报成功", _ok56 is False, _msg56)
+
+# 中-13 image_pull 预检 no 不下发 / already 核内容
+class _FakePull56(object):
+    def __init__(self):
+        self.installs = 0
+    def call(self, func, action, param=None):
+        if func == "docker_image" and action == "install":
+            self.installs += 1
+            raise A.IKuaiError("已存在相同内容")
+        if func == "docker_image":
+            return {"results": {"data": []}}
+        return {"results": {}}
+_fp56 = _FakePull56()
+_real_exists56 = A.remote_tag_exists
+try:
+    A.remote_tag_exists = lambda *a, **k: ("no", "404")
+    try:
+        _D56.image_pull(_fp56, "demo/app", "9.9.9", registries=["https://r"])
+        _raised56 = ""
+    except Exception as _e56:                            # noqa: BLE001
+        _raised56 = str(_e56)
+    ok("中-13 image_pull tag 不存在预检拦截不下发",
+       _fp56.installs == 0 and "不存在" in _raised56, (_fp56.installs, _raised56))
+    A.remote_tag_exists = lambda *a, **k: ("yes", "r")
+    try:
+        _D56.image_pull(_fp56, "demo/app", "9.9.9", registries=["https://r"])
+        _raised56 = ""
+    except Exception as _e56:                            # noqa: BLE001
+        _raised56 = str(_e56)
+    ok("中-13 image_pull already 但本地无记录如实报错",
+       "异常" in _raised56 or "查不到" in _raised56 or "不存在" in _raised56,
+       _raised56)
+finally:
+    A.remote_tag_exists = _real_exists56
+
+# 中-14 registry：带 host repo 全 404 降 unknown、digest 解析、分页、换源
+_real_get56 = A._registry_get
+try:
+    def _404(reg, repo, path, ctx=None, timeout=20, headers=None):
+        raise A.IKuaiError("HTTP 404")
+    A._registry_get = _404
+    _state56, _ = A.remote_tag_exists(["https://mirror"], "ghcr.io/owner/img",
+                                      "1.0")
+    ok("中-14 ghcr.io repo 全源 404 降 unknown 不硬拦截",
+       _state56 == "unknown", _state56)
+    _state56, _ = A.remote_tag_exists(["https://mirror"], "owner/img", "1.0")
+    ok("中-14 Docker Hub repo 全源 404 仍判 no", _state56 == "no", _state56)
+
+    def _pages(reg, repo, path, ctx=None, timeout=20, headers=None):
+        if "last=" in path:
+            return (json.dumps({"tags": ["2.0"]}).encode(), {})
+        return (json.dumps({"tags": ["1.0"]}).encode(),
+                {"Link": '</v2/%s/tags/list?n=200&last=1.0>; rel="next"' % repo})
+    # 第一页须满页或带 Link 才续查；这里用 Link 驱动
+    A._registry_get = _pages
+    _tags56, _ = A.remote_tags(["https://mirror"], "owner/img")
+    ok("中-14 remote_tags 跟随 Link 分页",
+       "1.0" in _tags56 and "2.0" in _tags56, _tags56)
+
+    def _digest_src(reg, repo, path, ctx=None, timeout=20, headers=None):
+        if "bad" in reg:
+            return (b"{}", {"Docker-Content-Digest": "sha256:" + "a" * 64})
+        body = json.dumps({"config": {"digest": "sha256:" + "b" * 64}}).encode()
+        return (body, {"Docker-Content-Digest": "sha256:" + "c" * 64})
+    A._registry_get = _digest_src
+    _man56, _cfgd56, _reg56 = A.remote_platform_digest(
+        ["https://bad", "https://good"], "owner/img", "latest")
+    ok("中-14 config digest 取不到继续试下一源",
+       _cfgd56 == "sha256:" + "b" * 64, (_man56, _cfgd56, _reg56))
+finally:
+    A._registry_get = _real_get56
+ok("中-14 repo_of 剥 digest", A.repo_of("a/b:1@sha256:" + "d" * 64) == "a/b",
+   A.repo_of("a/b:1@sha256:" + "d" * 64))
+ok("中-14 split_image digest 形式 tag 保留钉住事实",
+   A.split_image("a/b@sha256:" + "d" * 64)[2] == "sha256:" + "d" * 64
+   and A.split_image("a/b:1.2@sha256:" + "d" * 64)[2] == "1.2",
+   A.split_image("a/b@sha256:" + "d" * 64))
+
+# 中-4 审计覆盖：设置变更入审计；中-17 缓存 POST 后失效
+_before56 = len(server.AUDIT.recent(300))
+_d56, _c56 = req("/api/settings", {"pull_timeout": 1800})
+_rows56 = server.AUDIT.recent(300)
+ok("中-4 设置变更入审计",
+   any(r.get("action") == "settings.update" for r in _rows56[:5]),
+   [r.get("action") for r in _rows56[:5]])
+getattr(server, "invalidate_get_cache", lambda: None)()
+_d56, _ = req("/api/overview")
+_cached56 = len(getattr(server, "_get_cache", {}))
+_d56, _ = req("/api/settings", {"pull_timeout": 1800})
+ok("中-17 昂贵 GET 缓存且写操作后失效",
+   _cached56 >= 1 and len(getattr(server, "_get_cache", {})) == 0,
+   (_cached56, len(getattr(server, "_get_cache", {}))))
+ok("中-17 连接上限与 socket timeout 已设",
+   getattr(server.Handler, "timeout", None) and getattr(server, "MAX_CONCURRENT_REQUESTS", 0) >= 1,
+   (getattr(server.Handler, "timeout", None),
+    getattr(server, "MAX_CONCURRENT_REQUESTS", None)))
+
+# 低-2 compose 加固与版本对齐（静态核对）
+_compose56 = open(os.path.join(HERE, "..", "webapp", "docker-compose.yml"),
+                  encoding="utf-8").read()
+ok("低-2 compose read_only/cap_drop/no-new-privileges/限额",
+   all(x in _compose56 for x in ("read_only: true", "cap_drop",
+                                 "no-new-privileges", "mem_limit")),
+   _compose56[:120])
+ok("版本 1.6.10 server/compose 对齐",
+   server.VERSION == "1.6.10" and "idocker:1.6.10" in _compose56,
+   server.VERSION)
+shutil.rmtree(_tmp56, ignore_errors=True)
 
 
 # ---- 收尾：把还在跑的任务等完、把两个 HTTP 服务关掉再退出 ----
